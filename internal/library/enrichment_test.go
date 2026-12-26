@@ -857,3 +857,207 @@ func TestQueueHardcoverSeriesBackfill(t *testing.T) {
 		t.Fatalf("backfill after completed run n=%d err=%v, want 0", n, err)
 	}
 }
+
+func readTagIndexState(t *testing.T, store *Store, id string) (status string, updatedAt int64) {
+	t.Helper()
+	if err := store.db.QueryRow(`SELECT index_tags_status, index_tags_updated_at FROM works WHERE id = ?`, id).
+		Scan(&status, &updatedAt); err != nil {
+		t.Fatal(err)
+	}
+	return status, updatedAt
+}
+
+func assertFailedRetry(t *testing.T, store *Store, id, wantErr string, wantAttempts int, wantNextAt int64) {
+	t.Helper()
+	r := readEnrichRow(t, store, id)
+	if r.status != "failed" || r.err != wantErr || r.attempts != wantAttempts || r.nextAt != wantNextAt {
+		t.Fatalf("work %s enrich row = %+v, want failed/%q attempts=%d nextAt=%d", id, r, wantErr, wantAttempts, wantNextAt)
+	}
+}
+
+func TestApplyEnrichmentPartialCandidateQueuesAndRefreshesTagIndexing(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, user, _ := clockStore(t)
+	enableLLM(t, store, true)
+	wantNextAt := store.now().Add(failureBackoff[0]).UnixMilli()
+
+	// Placeholder ISBN work becomes auto-indexable when a partial candidate replaces its title despite a provider error.
+	ph, err := store.CreateWork(ctx, user, CreateWorkInput{Title: ISBNPlaceholderTitle("9780441172719"), ISBN: "9780441172719"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := readTagIndexState(t, store, ph.ID); st != "" {
+		t.Fatalf("placeholder initial index_tags_status = %q, want empty", st)
+	}
+	cand := &CandidateBook{Title: "Dune", Authors: []string{"Frank Herbert"}, Description: "Desert planet."}
+	if committed, err := store.ApplyEnrichment(ctx, pendingSnapshot(t, store, ph.ID), cand, "", "hardcover 503"); !committed || err != nil {
+		t.Fatalf("partial placeholder apply committed=%v err=%v", committed, err)
+	}
+	assertFailedRetry(t, store, ph.ID, "hardcover 503", 1, wantNextAt)
+	jobs, err := store.ListPendingWorkTagIndexing(ctx, 10, false)
+	if err != nil || len(jobs) != 1 || jobs[0].WorkID != ph.ID {
+		t.Fatalf("pending tag jobs = %+v err=%v, want %s", jobs, err, ph.ID)
+	}
+	if p := jobs[0].Prompt(); p.Title != "Dune" || p.Description != "Desert planet." || !reflect.DeepEqual(p.Authors, []string{"Frank Herbert"}) {
+		t.Fatalf("enriched tag prompt = %+v", p)
+	}
+	if committed, err := store.ApplyWorkIndexTags(ctx, jobs[0], []string{"desert planet"}); !committed || err != nil {
+		t.Fatalf("apply initial tags committed=%v err=%v", committed, err)
+	}
+
+	// Partial candidate on an already-indexed work refreshes tag indexing and supersedes an in-flight job on a frozen clock.
+	if err := store.QueueEnrichment(ctx, user, ph.ID); err != nil {
+		t.Fatal(err)
+	}
+	if committed, err := store.ApplyEnrichment(ctx, pendingSnapshot(t, store, ph.ID), &CandidateBook{Genres: []string{"Science Fiction"}}, "", "hardcover timeout"); !committed || err != nil {
+		t.Fatalf("refresh apply committed=%v err=%v", committed, err)
+	}
+	assertFailedRetry(t, store, ph.ID, "hardcover timeout", 1, wantNextAt)
+	jobs, err = store.ListPendingWorkTagIndexing(ctx, 10, false)
+	if err != nil || len(jobs) != 1 || jobs[0].WorkID != ph.ID || !reflect.DeepEqual(jobs[0].Genres, []string{"Science Fiction"}) {
+		t.Fatalf("refreshed tag jobs = %+v err=%v", jobs, err)
+	}
+	staleJob := jobs[0]
+	if err := store.QueueEnrichment(ctx, user, ph.ID); err != nil {
+		t.Fatal(err)
+	}
+	if committed, err := store.ApplyEnrichment(ctx, pendingSnapshot(t, store, ph.ID), &CandidateBook{SeriesName: "Dune"}, "", "hardcover timeout"); !committed || err != nil {
+		t.Fatalf("supersede apply committed=%v err=%v", committed, err)
+	}
+	if committed, err := store.ApplyWorkIndexTags(ctx, staleJob, []string{"stale tag"}); committed || err != nil {
+		t.Fatalf("stale tag job committed=%v err=%v, want superseded", committed, err)
+	}
+
+	// Manual index_tags override is still respected on partial candidate failures.
+	manual := []string{"hand picked"}
+	if _, err := store.UpdateWork(ctx, user, ph.ID, UpdateWorkInput{IndexTags: &manual}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.QueueEnrichment(ctx, user, ph.ID); err != nil {
+		t.Fatal(err)
+	}
+	if committed, err := store.ApplyEnrichment(ctx, pendingSnapshot(t, store, ph.ID), &CandidateBook{Description: "Updated"}, "", "hardcover 503"); !committed || err != nil {
+		t.Fatalf("locked partial apply committed=%v err=%v", committed, err)
+	}
+	if jobs, err := store.ListPendingWorkTagIndexing(ctx, 10, false); err != nil || len(jobs) != 0 {
+		t.Fatalf("locked work queued: %+v err=%v", jobs, err)
+	}
+}
+
+func TestApplyEnrichmentPartialCoverTagIndexingHandoff(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, user, _ := clockStore(t)
+	wantNextAt := store.now().Add(failureBackoff[0]).UnixMilli()
+
+	// Seed one already-indexed work (auto, not overridden) and one unindexed work.
+	enableLLM(t, store, true)
+	indexed, err := store.CreateWork(ctx, user, CreateWorkInput{Title: "Cover Keeps Existing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := store.ListPendingWorkTagIndexing(ctx, 10, false)
+	if err != nil || len(jobs) != 1 || jobs[0].WorkID != indexed.ID {
+		t.Fatalf("setup jobs = %+v err=%v", jobs, err)
+	}
+	if committed, err := store.ApplyWorkIndexTags(ctx, jobs[0], []string{"existing"}); !committed || err != nil {
+		t.Fatalf("seed tags committed=%v err=%v", committed, err)
+	}
+	_, revBefore := readTagIndexState(t, store, indexed.ID)
+
+	enableLLM(t, store, false)
+	unindexed, err := store.CreateWork(ctx, user, CreateWorkInput{Title: "Cover Queues"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enableLLM(t, store, true)
+
+	// Cover-only partial failure queues the unindexed work and preserves failed retry outcome.
+	if committed, err := store.ApplyEnrichment(ctx, pendingSnapshot(t, store, unindexed.ID), nil, "unindexed.png", "hardcover 503"); !committed || err != nil {
+		t.Fatalf("cover-only unindexed apply committed=%v err=%v", committed, err)
+	}
+	assertFailedRetry(t, store, unindexed.ID, "hardcover 503", 1, wantNextAt)
+	if st, _ := readTagIndexState(t, store, unindexed.ID); st != "pending" {
+		t.Fatalf("unindexed cover-only status = %q, want pending", st)
+	}
+
+	// Cover-only partial failure does not refresh an already-indexed work (refresh=false when cand==nil).
+	if committed, err := store.ApplyEnrichment(ctx, pendingSnapshot(t, store, indexed.ID), nil, "indexed.png", "hardcover 503"); !committed || err != nil {
+		t.Fatalf("cover-only indexed apply committed=%v err=%v", committed, err)
+	}
+	assertFailedRetry(t, store, indexed.ID, "hardcover 503", 1, wantNextAt)
+	if st, rev := readTagIndexState(t, store, indexed.ID); st != "complete" || rev != revBefore {
+		t.Fatalf("indexed cover-only refreshed: status=%q rev=%d want complete/%d", st, rev, revBefore)
+	}
+}
+
+func TestApplyEnrichmentNoHandoffOnDataFreeStaleOrRolledBack(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, user, _ := clockStore(t)
+	wantNextAt := store.now().Add(failureBackoff[0]).UnixMilli()
+
+	// Create works before enabling LLM so they start unindexed (status "").
+	noData, err := store.CreateWork(ctx, user, CreateWorkInput{Title: "No Data Failure"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleWork, err := store.CreateWork(ctx, user, CreateWorkInput{Title: "Stale Target"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	successWork, err := store.CreateWork(ctx, user, CreateWorkInput{Title: "Success Empty"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSnap := pendingSnapshot(t, store, staleWork.ID)
+	if err := store.QueueEnrichment(ctx, user, staleWork.ID); err != nil {
+		t.Fatal(err)
+	}
+	enableLLM(t, store, true)
+
+	// Data-free failure preserves retry scheduling without queueing tag indexing.
+	if committed, err := store.ApplyEnrichment(ctx, pendingSnapshot(t, store, noData.ID), nil, "", "upstream 503"); !committed || err != nil {
+		t.Fatalf("no-data failure committed=%v err=%v", committed, err)
+	}
+	assertFailedRetry(t, store, noData.ID, "upstream 503", 1, wantNextAt)
+	if st, _ := readTagIndexState(t, store, noData.ID); st != "" {
+		t.Fatalf("no-data failure queued tag indexing: status=%q", st)
+	}
+
+	// Stale generation partial result does not commit or queue tag indexing.
+	if committed, err := store.ApplyEnrichment(ctx, oldSnap, &CandidateBook{Description: "Stale"}, "stale.png", "hardcover 503"); committed || err != nil {
+		t.Fatalf("stale partial apply committed=%v err=%v, want no-op", committed, err)
+	}
+	if st, _ := readTagIndexState(t, store, staleWork.ID); st != "" {
+		t.Fatalf("stale partial apply queued tag indexing: status=%q", st)
+	}
+
+	// Data-free success still queues eligible unindexed work (existing success behavior).
+	if committed, err := store.ApplyEnrichment(ctx, pendingSnapshot(t, store, successWork.ID), nil, "", ""); !committed || err != nil {
+		t.Fatalf("data-free success committed=%v err=%v", committed, err)
+	}
+	if st, _ := readTagIndexState(t, store, successWork.ID); st != "pending" {
+		t.Fatalf("data-free success tag status = %q, want pending", st)
+	}
+
+	// Rolled-back partial failure leaves enrichment pending and produces no tag handoff.
+	rbWork, err := store.CreateWork(ctx, user, CreateWorkInput{Title: ISBNPlaceholderTitle("9780553293357"), ISBN: "9780553293357"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbSnap := pendingSnapshot(t, store, rbWork.ID)
+	if _, err := store.db.ExecContext(ctx, "ALTER TABLE works_fts RENAME TO broken_works_fts"); err != nil {
+		t.Fatal(err)
+	}
+	if committed, err := store.ApplyEnrichment(ctx, rbSnap, &CandidateBook{Title: "Foundation", Description: "Lost"}, "", "hardcover 503"); committed || err == nil {
+		t.Fatalf("rolled-back partial apply committed=%v err=%v, want error", committed, err)
+	}
+	if r := readEnrichRow(t, store, rbWork.ID); r.status != "pending" || r.attempts != 0 {
+		t.Fatalf("rolled-back enrich row = %+v, want pending/0", r)
+	}
+	if st, _ := readTagIndexState(t, store, rbWork.ID); st != "" {
+		t.Fatalf("rolled-back partial apply queued tag indexing: status=%q", st)
+	}
+}

@@ -312,7 +312,8 @@ func claimEnrichmentTx(ctx context.Context, tx *sql.Tx, pending PendingWork, enr
 // applyEnrichmentResultTx applies a claimed run's catalog data, schedule, and tag-queue handoff.
 func (s *Store) applyEnrichmentResultTx(ctx context.Context, tx *sql.Tx, pending PendingWork, claim enrichmentClaim, cand *CandidateBook, coverFile, enrichErr string, now time.Time) error {
 	workID := pending.ID
-	if cand != nil || coverFile != "" {
+	hasData := cand != nil || coverFile != ""
+	if hasData {
 		if err := s.applyCatalogEnrichmentTx(ctx, tx, workID, pending.EditionID, cand, coverFile); err != nil {
 			return err
 		}
@@ -320,8 +321,9 @@ func (s *Store) applyEnrichmentResultTx(ctx context.Context, tx *sql.Tx, pending
 	if err := scheduleNextEnrichmentTx(ctx, tx, workID, now, claim.attempts, claim.revisits, enrichErr); err != nil {
 		return err
 	}
-	if enrichErr == "" {
-		// New catalog metadata refreshes automatic tags, superseding any in-flight job.
+	if enrichErr == "" || hasData {
+		// Persisted catalog metadata refreshes automatic tags, superseding any in-flight job,
+		// even when a provider error marks the run failed for retry.
 		if err := s.maybeQueueWorkTagIndexingTx(ctx, tx, workID, cand != nil); err != nil {
 			return err
 		}
