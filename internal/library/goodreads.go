@@ -48,11 +48,11 @@ func (s *Store) ReconcileGoodreadsRuns(ctx context.Context, userID, workID strin
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	existing, err := listGoodreadsFinishedRunsTx(ctx, tx, userID, workID)
+	existing, occupied, err := listGoodreadsKeyedRunsTx(ctx, tx, userID, workID)
 	if err != nil {
 		return 0, err
 	}
-	plan := planGoodreadsReconciliation(existing, snap)
+	plan := planGoodreadsReconciliation(existing, occupied, snap)
 	if plan.update == nil && len(plan.inserts) == 0 {
 		return 0, nil
 	}
@@ -99,49 +99,56 @@ func parseGoodreadsSnapshot(requested []ReadRunInput) (goodreadsSnapshot, error)
 	return snap, nil
 }
 
-func listGoodreadsFinishedRunsTx(ctx context.Context, tx *sql.Tx, userID, workID string) ([]goodreadsExistingRun, error) {
+// listGoodreadsKeyedRunsTx returns the user's finished keyed Goodreads runs for
+// workID (eligible for count reconciliation and in-place dating) plus every key
+// reserved under the (user_id, source, source_key) uniqueness constraint,
+// including runs the user has since edited to reading or DNF.
+func listGoodreadsKeyedRunsTx(ctx context.Context, tx *sql.Tx, userID, workID string) ([]goodreadsExistingRun, map[string]bool, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, finished_at, source_key, created_at
+		SELECT id, status, finished_at, source_key, created_at
 		FROM read_runs
-		WHERE user_id = ? AND work_id = ? AND source = 'goodreads' AND status = 'finished' AND source_key != ''
+		WHERE user_id = ? AND work_id = ? AND source = 'goodreads' AND source_key != ''
 		ORDER BY created_at ASC, id ASC
 	`, userID, workID)
 	if err != nil {
-		return nil, fmt.Errorf("list goodreads runs: %w", err)
+		return nil, nil, fmt.Errorf("list goodreads runs: %w", err)
 	}
 
-	var out []goodreadsExistingRun
+	var finished []goodreadsExistingRun
+	occupied := map[string]bool{}
 	for rows.Next() {
 		var r goodreadsExistingRun
-		if err := rows.Scan(&r.id, &r.finishedAt, &r.sourceKey, &r.createdAt); err != nil {
+		var status string
+		if err := rows.Scan(&r.id, &status, &r.finishedAt, &r.sourceKey, &r.createdAt); err != nil {
 			_ = rows.Close()
-			return nil, fmt.Errorf("scan goodreads run: %w", err)
+			return nil, nil, fmt.Errorf("scan goodreads run: %w", err)
 		}
-		out = append(out, r)
+		occupied[r.sourceKey] = true
+		if status == "finished" {
+			finished = append(finished, r)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return nil, fmt.Errorf("iterate goodreads runs: %w", err)
+		return nil, nil, fmt.Errorf("iterate goodreads runs: %w", err)
 	}
 	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("close goodreads runs: %w", err)
+		return nil, nil, fmt.Errorf("close goodreads runs: %w", err)
 	}
-	return out, nil
+	return finished, occupied, nil
 }
 
-func planGoodreadsReconciliation(existing []goodreadsExistingRun, snap goodreadsSnapshot) goodreadsPlan {
-	existingKeys := make(map[string]bool, len(existing))
-	for _, r := range existing {
-		existingKeys[r.sourceKey] = true
-	}
-
+// planGoodreadsReconciliation counts only finished runs against the snapshot, but
+// never inserts or re-keys onto an occupied key, so a run the user edited to
+// reading or DNF is neither duplicated nor overwritten. occupied is mutated.
+func planGoodreadsReconciliation(existing []goodreadsExistingRun, occupied map[string]bool, snap goodreadsSnapshot) goodreadsPlan {
 	var plan goodreadsPlan
 	deficit := snap.count - len(existing)
-	if snap.dated != nil && !existingKeys[snap.dated.SourceKey] {
-		deficit = planGoodreadsDatedRun(&plan, existing, existingKeys, *snap.dated, deficit)
+	if snap.dated != nil && !occupied[snap.dated.SourceKey] {
+		deficit = planGoodreadsDatedRun(&plan, existing, occupied, *snap.dated, deficit)
 	}
 	if deficit > 0 {
-		plan.inserts = appendUnusedUndatedRuns(plan.inserts, snap.undated, existingKeys, deficit)
+		plan.inserts = appendUnusedUndatedRuns(plan.inserts, snap.undated, occupied, deficit)
 	}
 	return plan
 }
@@ -149,10 +156,10 @@ func planGoodreadsReconciliation(existing []goodreadsExistingRun, snap goodreads
 // planGoodreadsDatedRun inserts a new dated run while there is a deficit; at zero
 // deficit the count is unchanged, so an existing run is updated in place instead.
 // A zero deficit with a dated run implies existing is non-empty (count >= 1).
-func planGoodreadsDatedRun(plan *goodreadsPlan, existing []goodreadsExistingRun, existingKeys map[string]bool, dated ReadRunInput, deficit int) int {
+func planGoodreadsDatedRun(plan *goodreadsPlan, existing []goodreadsExistingRun, occupied map[string]bool, dated ReadRunInput, deficit int) int {
 	if deficit > 0 {
 		plan.inserts = append(plan.inserts, dated)
-		existingKeys[dated.SourceKey] = true
+		occupied[dated.SourceKey] = true
 		return deficit - 1
 	}
 	if deficit == 0 {
@@ -161,16 +168,16 @@ func planGoodreadsDatedRun(plan *goodreadsPlan, existing []goodreadsExistingRun,
 	return deficit
 }
 
-func appendUnusedUndatedRuns(dst, undated []ReadRunInput, existingKeys map[string]bool, deficit int) []ReadRunInput {
+func appendUnusedUndatedRuns(dst, undated []ReadRunInput, occupied map[string]bool, deficit int) []ReadRunInput {
 	for _, u := range undated {
 		if deficit == 0 {
 			break
 		}
-		if existingKeys[u.SourceKey] {
+		if occupied[u.SourceKey] {
 			continue
 		}
 		dst = append(dst, u)
-		existingKeys[u.SourceKey] = true
+		occupied[u.SourceKey] = true
 		deficit--
 	}
 	return dst
