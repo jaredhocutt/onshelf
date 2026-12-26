@@ -198,6 +198,23 @@ func TestDiscoverOwnLibraryAndDismissalExclusion(t *testing.T) {
 	if _, err := store.db.ExecContext(ctx, `DELETE FROM copies WHERE work_id = ?`, upNextWork.ID); err != nil {
 		t.Fatalf("delete temp copy: %v", err)
 	}
+	// Adding the temp print copy defaulted Alice's status to tbr; reset it so only Up Next remains.
+	if _, err := store.db.ExecContext(ctx, `UPDATE user_books SET status = 'none' WHERE user_id = ? AND work_id = ?`, aliceID, upNextWork.ID); err != nil {
+		t.Fatalf("reset temp copy tbr: %v", err)
+	}
+	// Solaris must qualify solely through Alice's Up Next slot: no copy, no non-none user_book, no read run.
+	var queued, altSignals int
+	if err := store.db.QueryRowContext(ctx, `
+		SELECT (SELECT COUNT(*) FROM user_up_next WHERE user_id = ? AND work_id = ?),
+		       (SELECT COUNT(*) FROM copies WHERE work_id = ?) +
+		       (SELECT COUNT(*) FROM user_books WHERE user_id = ? AND work_id = ? AND status != 'none') +
+		       (SELECT COUNT(*) FROM read_runs WHERE user_id = ? AND work_id = ?)
+	`, aliceID, upNextWork.ID, upNextWork.ID, aliceID, upNextWork.ID, aliceID, upNextWork.ID).Scan(&queued, &altSignals); err != nil {
+		t.Fatalf("check up next fixture: %v", err)
+	}
+	if queued != 1 || altSignals != 0 {
+		t.Fatalf("solaris fixture: up_next rows = %d (want 1), alternate signals = %d (want 0)", queued, altSignals)
+	}
 	// Unset user_book (status='none', no copy/run/up_next) must NOT be excluded.
 	if _, err := store.CreateWork(ctx, aliceID, CreateWorkInput{
 		Title: "Cleared Entry", Authors: []string{"Pat Test"}, OpenLibraryWorkKey: "/works/OL5W", Status: "none",
@@ -248,6 +265,29 @@ func TestDiscoverOwnLibraryAndDismissalExclusion(t *testing.T) {
 		t.Fatalf("get rail: %v", err)
 	}
 	kept := rail.Candidates
+	// Up Next alone puts Solaris in Alice's profile; Bob's profile never contains it.
+	aliceProfile, err := store.GetDiscoverProfile(ctx, aliceID)
+	if err != nil {
+		t.Fatalf("get alice profile: %v", err)
+	}
+	bobProfile, err := store.GetDiscoverProfile(ctx, bobID)
+	if err != nil {
+		t.Fatalf("get bob profile: %v", err)
+	}
+	inProfile := func(p *DiscoverProfile, title string) bool {
+		for _, b := range p.Books {
+			if b.Title == title {
+				return true
+			}
+		}
+		return false
+	}
+	if !inProfile(aliceProfile, "Solaris") {
+		t.Fatalf("expected Up Next-only Solaris in alice profile, got %+v", aliceProfile.Books)
+	}
+	if inProfile(bobProfile, "Solaris") {
+		t.Fatalf("alice Up Next work leaked into bob profile: %+v", bobProfile.Books)
+	}
 	if len(kept) != DiscoverMaxCandidates {
 		t.Fatalf("expected cap %d, got %d: %+v", DiscoverMaxCandidates, len(kept), kept)
 	}
@@ -258,6 +298,18 @@ func TestDiscoverOwnLibraryAndDismissalExclusion(t *testing.T) {
 	wantTitles := []string{"Cleared Entry", "Bob Only Book", "Legacy Copy Book", "Keep 1", "Keep 2", "Keep 3", "Keep 4", "Keep 5"}
 	if !reflect.DeepEqual(gotTitles, wantTitles) {
 		t.Fatalf("kept titles = %v, want %v", gotTitles, wantTitles)
+	}
+	if err := store.ReplaceDiscoverCandidates(ctx, bobID, []DiscoverCandidate{
+		{Title: "Solaris", Authors: []string{"Stanislaw Lem"}, OpenLibraryWorkKey: "/works/OL4W"},
+	}, 0, DiscoverRequest{}); err != nil {
+		t.Fatalf("replace bob solaris candidate: %v", err)
+	}
+	bobRail, err := store.GetDiscoverRail(ctx, bobID)
+	if err != nil {
+		t.Fatalf("get bob rail: %v", err)
+	}
+	if len(bobRail.Candidates) != 1 || bobRail.Candidates[0].Title != "Solaris" {
+		t.Fatalf("alice up next must not exclude solaris for bob, got %+v", bobRail.Candidates)
 	}
 
 	// Dismiss "Keep 1" and confirm dismissal survives future replaces by both OL key and normalized title/author.
