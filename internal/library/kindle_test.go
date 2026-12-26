@@ -234,3 +234,60 @@ func TestKindleUpdateUnbindsPrintEditionAndAddDefaultsTBR(t *testing.T) {
 		t.Fatalf("after kindle add status=%q kindle_url=%q, want tbr with link", d.UserStatus, d.KindleURL)
 	}
 }
+
+func TestKindleCopyStampsExistingEbookEdition(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, s, _, alice, _ := openExportTestDB(t)
+
+	w, err := s.CreateWork(ctx, alice, CreateWorkInput{Title: "Ebook First", Format: "ebook", FillMissing: true})
+	if err != nil {
+		t.Fatalf("create ebook work: %v", err)
+	}
+	if len(w.Editions) != 1 || w.Editions[0].Format != "ebook" || w.Editions[0].ASIN != "" {
+		t.Fatalf("editions = %#v, want one identifierless ebook edition", w.Editions)
+	}
+	origEdID := w.Editions[0].ID
+
+	c, err := s.AddCopy(ctx, alice, w.ID, CopyInput{Provider: "kindle", EditionID: origEdID, KindleASIN: " b00kindle1 "})
+	if err != nil {
+		t.Fatalf("add kindle copy to existing ebook edition: %v", err)
+	}
+	if c.EditionID != origEdID || c.KindleASIN != kindleASIN || c.Provider != ProviderKindle {
+		t.Fatalf("copy = %#v, want edition %q and ASIN %s", c, origEdID, kindleASIN)
+	}
+
+	got, err := s.GetWork(ctx, alice, w.ID)
+	if err != nil {
+		t.Fatalf("get work: %v", err)
+	}
+	if len(got.Editions) != 1 || got.Editions[0].ID != origEdID || got.Editions[0].ASIN != kindleASIN {
+		t.Fatalf("editions after stamp = %#v, want single edition %q with ASIN %s", got.Editions, origEdID, kindleASIN)
+	}
+	if len(got.Copies) != 1 || got.Copies[0].EditionID != origEdID || got.Copies[0].KindleASIN != kindleASIN {
+		t.Fatalf("copies after stamp = %#v, want single copy pointing to %q", got.Copies, origEdID)
+	}
+
+	check, err := s.CheckBook(ctx, alice, kindleASIN, nil)
+	if err != nil || check.Work == nil || check.Work.ID != w.ID || check.MatchedBy != "asin" {
+		t.Fatalf("CheckBook(%s) = %#v, %v; want work %q matched by asin", kindleASIN, check, err, w.ID)
+	}
+	if len(check.Work.Editions) != 1 || check.Work.Editions[0].ID != origEdID {
+		t.Fatalf("CheckBook editions = %#v, want original edition %q", check.Work.Editions, origEdID)
+	}
+
+	// Conflicting ASIN on the already-stamped edition must fail without mutating ASIN or copy count.
+	if _, err := s.AddCopy(ctx, alice, w.ID, CopyInput{Provider: "kindle", EditionID: origEdID, KindleASIN: "B00OTHER99"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("conflicting ASIN err = %v, want ErrInvalidInput", err)
+	}
+	after, err := s.GetWork(ctx, alice, w.ID)
+	if err != nil {
+		t.Fatalf("get work after conflict: %v", err)
+	}
+	if len(after.Editions) != 1 || after.Editions[0].ID != origEdID || after.Editions[0].ASIN != kindleASIN {
+		t.Fatalf("editions after conflict = %#v, want unchanged edition %q with ASIN %s", after.Editions, origEdID, kindleASIN)
+	}
+	if len(after.Copies) != 1 || after.Copies[0].ID != c.ID {
+		t.Fatalf("copies after conflict = %#v, want unchanged single copy %q", after.Copies, c.ID)
+	}
+}
