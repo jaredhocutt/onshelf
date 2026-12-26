@@ -289,6 +289,86 @@ func TestCatalogImportFillMissing(t *testing.T) {
 	}
 }
 
+func TestCatalogImportFillMissingPageLock(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, user := catalogFixture(t)
+	ptr := func(v int) *int { return &v }
+	findEdition := func(editions []Edition, id string) (Edition, bool) {
+		for _, ed := range editions {
+			if ed.ID == id {
+				return ed, true
+			}
+		}
+		return Edition{}, false
+	}
+
+	// Manually locked page_count on an ISBN-less edition survives a FillMissing import
+	// that attaches a higher-priority ISBN edition with a different page count.
+	locked, err := store.CreateWork(ctx, user, CreateWorkInput{
+		Title: "Locked Pages", Authors: []string{"Writer"}, Format: "paperback",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateWork(ctx, user, locked.ID, UpdateWorkInput{PageCount: ptr(120)}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.CommitWork(ctx, user, CreateWorkInput{
+		Title: "Locked Pages", Authors: []string{"Writer"}, ISBN: "9780441172719",
+		Format: "hardcover", Publisher: "Ace", EditionPublishedYear: ptr(2005),
+		Language: "en", PageCount: ptr(350), FillMissing: true,
+	})
+	if err != nil || res.Created || res.WorkID != locked.ID || res.EditionID == "" {
+		t.Fatalf("locked FillMissing commit = %+v, err=%v", res, err)
+	}
+	got, err := store.GetWork(ctx, user, locked.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Editions) != 2 {
+		t.Fatalf("locked editions len = %d, want 2: %+v", len(got.Editions), got.Editions)
+	}
+	added, ok := findEdition(got.Editions, res.EditionID)
+	if !ok || added.ISBN13 != "9780441172719" || added.Format != "hardcover" || added.Publisher != "Ace" ||
+		added.PublishedYear == nil || *added.PublishedYear != 2005 || added.Language != "en" || added.PageCount != nil {
+		t.Fatalf("new ISBN edition = %+v (found=%v), want identifier/metadata kept and PageCount nil", added, ok)
+	}
+	if got.PageCount == nil || *got.PageCount != 120 {
+		t.Fatalf("locked GetWork PageCount = %v, want 120", got.PageCount)
+	}
+	summaries, total, err := store.ListWorks(ctx, user, ListFilter{Query: "9780441172719"})
+	if err != nil || total != 1 || len(summaries) != 1 || summaries[0].ID != locked.ID || summaries[0].PageCount == nil || *summaries[0].PageCount != 120 {
+		t.Fatalf("locked ListWorks summary = %+v total=%d err=%v, want PageCount 120", summaries, total, err)
+	}
+
+	// Unlocked work still seeds incoming page count onto the new ISBN edition.
+	unlocked, err := store.CreateWork(ctx, user, CreateWorkInput{
+		Title: "Unlocked Pages", Authors: []string{"Writer"}, Format: "paperback", PageCount: ptr(120),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = store.CommitWork(ctx, user, CreateWorkInput{
+		Title: "Unlocked Pages", Authors: []string{"Writer"}, ISBN: "9780441013593",
+		Format: "hardcover", PageCount: ptr(350), FillMissing: true,
+	})
+	if err != nil || res.Created || res.WorkID != unlocked.ID || res.EditionID == "" {
+		t.Fatalf("unlocked FillMissing commit = %+v, err=%v", res, err)
+	}
+	got, err = store.GetWork(ctx, user, unlocked.ID)
+	if err != nil || len(got.Editions) != 2 {
+		t.Fatalf("unlocked work = %+v, err=%v", got, err)
+	}
+	added, ok = findEdition(got.Editions, res.EditionID)
+	if !ok || added.ISBN13 != "9780441013593" || added.PageCount == nil || *added.PageCount != 350 {
+		t.Fatalf("unlocked new ISBN edition = %+v (found=%v), want PageCount 350", added, ok)
+	}
+	if got.PageCount == nil || *got.PageCount != 350 {
+		t.Fatalf("unlocked GetWork PageCount = %v, want 350", got.PageCount)
+	}
+}
+
 func TestCommitWorkReturnsEditionID(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
