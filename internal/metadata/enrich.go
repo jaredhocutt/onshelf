@@ -33,8 +33,9 @@ type Enricher struct {
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
 	workTimeout time.Duration
-	// OnCatalogEnriched, when set before Start, is called after a successful
-	// enrichment commits so the tag indexer picks up refreshed catalog metadata.
+	// OnCatalogEnriched, when set before Start, is called after an enrichment
+	// commits successfully or persists a candidate or cover so the tag indexer
+	// picks up refreshed catalog metadata.
 	OnCatalogEnriched func()
 	// SeriesSettings, when set before Start, supplies household LLM settings for series fallback.
 	SeriesSettings *llm.Store
@@ -199,7 +200,7 @@ func (e *Enricher) persistResult(p library.PendingWork, cand *library.CandidateB
 	if err != nil && e.ctx.Err() == nil {
 		log.Printf("enricher: apply failed for %s: %v", p.ID, err)
 	}
-	if committed && lookupErr == "" && e.OnCatalogEnriched != nil {
+	if committed && (lookupErr == "" || cand != nil || coverFile != "") && e.OnCatalogEnriched != nil {
 		e.OnCatalogEnriched()
 	}
 	if !committed && coverFile != "" {
