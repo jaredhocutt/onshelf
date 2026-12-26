@@ -659,6 +659,75 @@ func TestEnricherNotifiesTagIndexerAfterCommit(t *testing.T) {
 	if got, err := store.GetWork(ctx, user, ok.ID); err != nil || got.EnrichmentStatus != "failed" || notified != 1 {
 		t.Fatalf("after failure: status=%q notified=%d err=%v", got.EnrichmentStatus, notified, err)
 	}
+
+	// A failed run that commits a candidate still wakes the callback.
+	nextPending := func() library.PendingWork {
+		t.Helper()
+		if err := store.QueueEnrichment(ctx, user, ok.ID); err != nil {
+			t.Fatal(err)
+		}
+		items, err := store.ListPendingEnrichment(ctx, 1)
+		if err != nil || len(items) != 1 {
+			t.Fatalf("pending=%+v err=%v", items, err)
+		}
+		return items[0]
+	}
+	year := 1965
+	pCand := nextPending()
+	e.persistResult(pCand, &library.CandidateBook{Title: "Dune", FirstPublishedYear: &year}, "", "hardcover 503")
+	got, err := store.GetWork(ctx, user, ok.ID)
+	if err != nil || got.EnrichmentStatus != "failed" || got.FirstPublishedYear == nil || *got.FirstPublishedYear != year || notified != 2 {
+		t.Fatalf("after partial candidate: got=%+v notified=%d err=%v", got, notified, err)
+	}
+
+	// A failed run that commits a cover still wakes the callback.
+	coverWork, err := store.CreateWork(ctx, user, library.CreateWorkInput{Title: "Cover Only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coverPending, err := store.ListPendingEnrichment(ctx, 1)
+	if err != nil || len(coverPending) != 1 || coverPending[0].ID != coverWork.ID {
+		t.Fatalf("coverPending=%+v err=%v", coverPending, err)
+	}
+	pCover := coverPending[0]
+	pCover.CoverSourceURL = e.resolver.cfg.OpenLibraryBase + "/cover.png"
+	coverFile := e.fetchCover(ctx, pCover, nil)
+	if coverFile == "" {
+		t.Fatal("cover download failed")
+	}
+	e.persistResult(pCover, nil, coverFile, "hardcover 503")
+	got, err = store.GetWork(ctx, user, coverWork.ID)
+	if err != nil || got.EnrichmentStatus != "failed" || !got.HasCover || notified != 3 {
+		t.Fatalf("after partial cover: got=%+v notified=%d err=%v", got, notified, err)
+	}
+
+	// A stale generation does not commit, wake the callback, or leave its cover behind.
+	staleWork, err := store.CreateWork(ctx, user, library.CreateWorkInput{Title: "Stale Work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stalePending, err := store.ListPendingEnrichment(ctx, 1)
+	if err != nil || len(stalePending) != 1 || stalePending[0].ID != staleWork.ID {
+		t.Fatalf("stalePending=%+v err=%v", stalePending, err)
+	}
+	stale := stalePending[0]
+	stale.CoverSourceURL = e.resolver.cfg.OpenLibraryBase + "/cover.png"
+	staleFile := e.fetchCover(ctx, stale, nil)
+	if staleFile == "" {
+		t.Fatal("stale cover download failed")
+	}
+	if err := store.QueueEnrichment(ctx, user, staleWork.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.persistResult(stale, &library.CandidateBook{Title: "Stale"}, staleFile, "hardcover 503")
+	got, err = store.GetWork(ctx, user, staleWork.ID)
+	if err != nil || got.EnrichmentStatus != "pending" || got.Title != "Stale Work" || got.HasCover || notified != 3 {
+		t.Fatalf("after stale partial: got=%+v notified=%d err=%v", got, notified, err)
+	}
+	stalePath := filepath.Join(e.resolver.cfg.CoversDir, staleFile)
+	if _, err := os.Stat(stalePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale cover %s not reclaimed: %v", stalePath, err)
+	}
 }
 
 // budgetFixture serves Open Library search (titles starting "Slow" hang until the client gives
