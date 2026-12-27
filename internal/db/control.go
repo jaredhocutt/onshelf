@@ -43,10 +43,22 @@ type Family struct {
 	CreatedAt, UpdatedAt int64
 }
 
+func controlNonempty(values ...string) error {
+	for _, value := range values {
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("control: values must not be empty")
+		}
+	}
+	return nil
+}
+
 func (c *Control) CreateFamily(ctx context.Context, name, status string) (Family, error) {
+	if err := controlNonempty(name, status); err != nil {
+		return Family{}, err
+	}
 	now := time.Now().UnixMilli()
 	f := Family{NewID(), name, status, now, now}
-	_, err := c.db.ExecContext(ctx, `INSERT INTO families VALUES (?, ?, ?, ?, ?)`, f.ID, f.Name, f.Status, f.CreatedAt, f.UpdatedAt)
+	_, err := c.db.ExecContext(ctx, `INSERT INTO families (id, name, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, f.ID, f.Name, f.Status, f.CreatedAt, f.UpdatedAt)
 	if err != nil {
 		return Family{}, fmt.Errorf("create family: %w", err)
 	}
@@ -61,6 +73,9 @@ func (c *Control) Family(ctx context.Context, id string) (Family, error) {
 	return f, nil
 }
 func (c *Control) UpdateFamily(ctx context.Context, id, name, status string) error {
+	if err := controlNonempty(id, name, status); err != nil {
+		return err
+	}
 	res, err := c.db.ExecContext(ctx, `UPDATE families SET name = ?, status = ?, updated_at = ? WHERE id = ?`, name, status, time.Now().UnixMilli(), id)
 	if err != nil {
 		return fmt.Errorf("update family: %w", err)
@@ -78,7 +93,10 @@ func (c *Control) UpdateFamily(ctx context.Context, id, name, status string) err
 type ControlRoute struct{ FamilyID, UserID string }
 
 func (c *Control) RegisterEmail(ctx context.Context, email, familyID, userID string) error {
-	_, err := c.db.ExecContext(ctx, `INSERT INTO email_routes VALUES (?, ?, ?)`, strings.ToLower(strings.TrimSpace(email)), familyID, userID)
+	if err := controlNonempty(email, familyID, userID); err != nil {
+		return err
+	}
+	_, err := c.db.ExecContext(ctx, `INSERT INTO email_routes (email, family_id, user_id) VALUES (?, ?, ?)`, strings.ToLower(strings.TrimSpace(email)), familyID, userID)
 	if err != nil {
 		return fmt.Errorf("register email: %w", err)
 	}
@@ -93,7 +111,10 @@ func (c *Control) LookupEmail(ctx context.Context, email string) (ControlRoute, 
 	return r, nil
 }
 func (c *Control) RegisterSSO(ctx context.Context, issuer, subject, familyID, userID string) error {
-	_, err := c.db.ExecContext(ctx, `INSERT INTO sso_routes VALUES (?, ?, ?, ?)`, issuer, subject, familyID, userID)
+	if err := controlNonempty(issuer, subject, familyID, userID); err != nil {
+		return err
+	}
+	_, err := c.db.ExecContext(ctx, `INSERT INTO sso_routes (issuer, subject, family_id, user_id) VALUES (?, ?, ?, ?)`, issuer, subject, familyID, userID)
 	if err != nil {
 		return fmt.Errorf("register SSO: %w", err)
 	}
@@ -108,9 +129,12 @@ func (c *Control) LookupSSO(ctx context.Context, issuer, subject string) (Contro
 	return r, nil
 }
 func (c *Control) SetInstanceAdmin(ctx context.Context, familyID, userID string, granted bool) error {
+	if err := controlNonempty(familyID, userID); err != nil {
+		return err
+	}
 	var err error
 	if granted {
-		_, err = c.db.ExecContext(ctx, `INSERT OR IGNORE INTO instance_admins VALUES (?, ?)`, familyID, userID)
+		_, err = c.db.ExecContext(ctx, `INSERT INTO instance_admins (family_id, user_id) VALUES (?, ?) ON CONFLICT (family_id, user_id) DO NOTHING`, familyID, userID)
 	} else {
 		_, err = c.db.ExecContext(ctx, `DELETE FROM instance_admins WHERE family_id = ? AND user_id = ?`, familyID, userID)
 	}
