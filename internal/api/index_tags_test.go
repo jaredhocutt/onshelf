@@ -134,4 +134,16 @@ func TestWorkTagIndexBackfillExcludesHiddenWork(t *testing.T) {
 	if st := status(); st != "pending" {
 		t.Fatalf("after admin backfill hidden work index_tags_status = %q, want pending", st)
 	}
+
+	// Single-work tag indexing also succeeds with a nil Extractor.
+	req, _ := http.NewRequest("POST", f.url+"/api/v1/works/"+hiddenWork+"/tags/index", nil)
+	req.AddCookie(f.adminCookie)
+	r, b := f.do(req)
+	var detail library.WorkDetail
+	if err := json.Unmarshal(b, &detail); err != nil {
+		t.Fatalf("decode index response: %v (%s)", err, b)
+	}
+	if r.StatusCode != http.StatusAccepted || detail.IndexTagsStatus != "pending" {
+		t.Fatalf("admin index with nil Extractor = %d status=%q: %s", r.StatusCode, detail.IndexTagsStatus, b)
+	}
 }

@@ -80,9 +80,7 @@ func (s *Server) handleIndexWorkTags(w http.ResponseWriter, r *http.Request) {
 		mapErr(w, err)
 		return
 	}
-	if s.cfg.Extractor != nil {
-		s.cfg.Extractor.Notify()
-	}
+	s.cfg.Extractor.Notify()
 	writeJSON(w, http.StatusAccepted, detail)
 }
 
@@ -99,9 +97,7 @@ func (s *Server) handleBackfillWorkTags(w http.ResponseWriter, r *http.Request) 
 		mapErr(w, err)
 		return
 	}
-	if s.cfg.Extractor != nil {
-		s.cfg.Extractor.Notify()
-	}
+	s.cfg.Extractor.Notify()
 	writeJSON(w, http.StatusAccepted, map[string]int{"queued": n})
 }
 
