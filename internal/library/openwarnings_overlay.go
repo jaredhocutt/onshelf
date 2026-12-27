@@ -131,16 +131,9 @@ func openWarningsQueryForCandidate(cand *CandidateBook, fallback OpenWarningsQue
 }
 
 func openWarningsQueryForOffline(w OfflineWork, olWorkKey string) OpenWarningsQuery {
-	var isbn13, isbn10 string
-	if len(w.ISBN13s) > 0 {
-		isbn13 = w.ISBN13s[0]
-	}
-	if len(w.ISBN10s) > 0 {
-		isbn10 = w.ISBN10s[0]
-	}
 	return OpenWarningsQuery{
-		ISBN13:            isbn13,
-		ISBN10:            isbn10,
+		ISBN13:            w.primaryISBN13,
+		ISBN10:            w.primaryISBN10,
 		OpenLibraryWorkID: olWorkKey,
 		Title:             w.Title,
 		Author:            primaryAuthorName(w.Authors),
