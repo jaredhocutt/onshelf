@@ -86,7 +86,7 @@ func NewServer(cfg Config) *Server {
 	cop.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeErr(w, http.StatusForbidden, "cross-origin request rejected")
 	}))
-	s.handler = withSecurityHeaders(cop.Handler(s.mux))
+	s.handler = withSecurityHeaders(cop.Handler(s.mux), cfg.CookieSecure)
 	return s
 }
 
@@ -289,9 +289,15 @@ const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inl
 	"font-src 'self'; connect-src 'self'; media-src 'self' blob:; worker-src 'self'; manifest-src 'self'; " +
 	"object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 
+// hstsValue is HSTS for HTTPS responses only; no includeSubDomains or preload so
+// sibling self-hosted hosts are not pinned.
+const hstsValue = "max-age=31536000"
+
 // withSecurityHeaders sets browser hardening headers on every response and
 // defaults API responses to no-store unless a handler sets its own policy.
-func withSecurityHeaders(next http.Handler) http.Handler {
+// HSTS is sent only for direct TLS requests, or for requests forwarded as https
+// when cookieSecure (ONSHELF_COOKIE_SECURE=1) declares an HTTPS reverse proxy.
+func withSecurityHeaders(next http.Handler, cookieSecure bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
@@ -299,6 +305,9 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Permissions-Policy", "camera=(self), microphone=(), geolocation=(), payment=(), usb=()")
 		h.Set("Content-Security-Policy", csp)
+		if r.TLS != nil || (cookieSecure && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) {
+			h.Set("Strict-Transport-Security", hstsValue)
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			h.Set("Cache-Control", "no-store")
 		}
