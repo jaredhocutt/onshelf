@@ -1023,3 +1023,111 @@ func TestDiscoverRefreshAfterRunWithNoRequestSurvives(t *testing.T) {
 	}
 	assertDiscoverDue(t, store, aliceID, false)
 }
+
+func TestDiscoverHistoryCountParity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, _, aliceID, bobID, _ := newDiscoverTestEnv(t)
+
+	create := func(userID, title, status string, rating *float64) string {
+		t.Helper()
+		w, err := store.CreateWork(ctx, userID, CreateWorkInput{
+			Title: title, Authors: []string{"Author"}, Status: status, Rating: rating,
+		})
+		if err != nil {
+			t.Fatalf("create %s: %v", title, err)
+		}
+		return w.ID
+	}
+	addRun := func(userID, workID, status, finishedAt string) {
+		t.Helper()
+		if _, err := store.AddReadRun(ctx, userID, workID, ReadRunInput{
+			Status: status, FinishedAt: finishedAt, Source: "manual",
+		}); err != nil {
+			t.Fatalf("add run (%s, %s): %v", status, finishedAt, err)
+		}
+	}
+
+	// Alice: 4 distinct eligible works across user_books only, read_runs only, and overlapping.
+	ubReadOnly := create(aliceID, "UB Read Only", "read", nil) // 1: user_books status='read'
+	create(aliceID, "UB Rated Only", "dnf", ptrFloat(3.5))     // 2: user_books rating IS NOT NULL
+	runOnly := create(aliceID, "Run Only", "tbr", nil)         // 3: read_runs finished only (tbr reset below)
+	addRun(aliceID, runOnly, "finished", "2026-01-10")
+	// AddReadRun promotes user_books.status to 'read'; reset so it qualifies strictly via read_runs.
+	if _, err := store.db.ExecContext(ctx, `UPDATE user_books SET status = 'none', rating = NULL WHERE user_id = ? AND work_id = ?`, aliceID, runOnly); err != nil {
+		t.Fatalf("reset run-only user_books: %v", err)
+	}
+	overlap := create(aliceID, "Overlap", "read", ptrFloat(4.5)) // 4: qualifies in both tables
+	addRun(aliceID, overlap, "finished", "2026-02-01")
+	addRun(aliceID, overlap, "finished", "2026-03-01")
+
+	// Alice ineligible rows must not count.
+	ineligible := create(aliceID, "Ineligible TBR", "tbr", nil)
+	addRun(aliceID, ineligible, "dnf", "")
+	create(aliceID, "Ineligible DNF", "dnf", nil)
+	create(aliceID, "Ineligible Reading", "reading", nil)
+
+	// Bob: 2 distinct eligible works (multi-user isolation).
+	bobOnly := create(bobID, "Bob Finished", "read", ptrFloat(5.0))
+	addRun(bobID, bobOnly, "finished", "2026-04-01")
+	bobRunOnly := create(bobID, "Bob Run Only", "tbr", nil)
+	addRun(bobID, bobRunOnly, "finished", "2026-04-02")
+	if _, err := store.db.ExecContext(ctx, `UPDATE user_books SET status = 'none', rating = NULL WHERE user_id = ? AND work_id = ?`, bobID, bobRunOnly); err != nil {
+		t.Fatalf("reset bob run-only user_books: %v", err)
+	}
+
+	checkParity := func(userID string, wantCount int) {
+		t.Helper()
+		profile, err := store.GetDiscoverProfile(ctx, userID)
+		if err != nil {
+			t.Fatalf("get profile %s: %v", userID, err)
+		}
+		if profile.HistoryCount != wantCount {
+			t.Fatalf("user %s HistoryCount = %d, want %d", userID, profile.HistoryCount, wantCount)
+		}
+		if err := store.SetDiscoverStatus(ctx, userID, DiscoverStatusInsufficientHistory, "", wantCount, DiscoverRequest{}); err != nil {
+			t.Fatalf("set status %s=%d: %v", userID, wantCount, err)
+		}
+		assertDiscoverDue(t, store, userID, false)
+
+		if err := store.SetDiscoverStatus(ctx, userID, DiscoverStatusInsufficientHistory, "", wantCount-1, DiscoverRequest{}); err != nil {
+			t.Fatalf("set status %s=%d: %v", userID, wantCount-1, err)
+		}
+		assertDiscoverDue(t, store, userID, true)
+
+		if err := store.SetDiscoverStatus(ctx, userID, DiscoverStatusInsufficientHistory, "", wantCount+1, DiscoverRequest{}); err != nil {
+			t.Fatalf("set status %s=%d: %v", userID, wantCount+1, err)
+		}
+		assertDiscoverDue(t, store, userID, true)
+
+		if err := store.SetDiscoverStatus(ctx, userID, DiscoverStatusInsufficientHistory, "", wantCount, DiscoverRequest{}); err != nil {
+			t.Fatalf("restore status %s=%d: %v", userID, wantCount, err)
+		}
+	}
+
+	checkParity(aliceID, 4)
+	checkParity(bobID, 2)
+
+	// Adding a finished read_run to a work already qualifying via user_books does not change count or due state.
+	addRun(aliceID, ubReadOnly, "finished", "2026-05-01")
+	p, err := store.GetDiscoverProfile(ctx, aliceID)
+	if err != nil {
+		t.Fatalf("get profile after overlapping run: %v", err)
+	}
+	if p.HistoryCount != 4 {
+		t.Fatalf("overlapping run changed HistoryCount to %d, want 4", p.HistoryCount)
+	}
+	assertDiscoverDue(t, store, aliceID, false)
+
+	// Adding a finished read_run on a previously ineligible work increments both count and due state.
+	addRun(aliceID, ineligible, "finished", "2026-05-02")
+	p, err = store.GetDiscoverProfile(ctx, aliceID)
+	if err != nil {
+		t.Fatalf("get profile after new run: %v", err)
+	}
+	if p.HistoryCount != 5 {
+		t.Fatalf("new run HistoryCount = %d, want 5", p.HistoryCount)
+	}
+	assertDiscoverDue(t, store, aliceID, true)
+	assertDiscoverDue(t, store, bobID, false)
+}
