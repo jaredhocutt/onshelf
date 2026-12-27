@@ -90,6 +90,55 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorResponse" }
+    ImportRateLimited:
+      description: >-
+        Too many concurrent imports in progress (at most 2 per server), or
+        import rate limit exceeded (10 per 15 minutes per user, 20 per 15
+        minutes household). The `error` field is a user-readable sentence;
+        retry after the advertised delay.
+      headers:
+        Retry-After:
+          description: Seconds until the request may be retried.
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    MetadataRateLimited:
+      description: >-
+        Metadata lookup or enrichment rate limit exceeded (60 per minute per
+        user, 120 per minute household). The `error` field is a user-readable
+        sentence; retry after the advertised delay.
+      headers:
+        Retry-After:
+          description: Seconds until the rate-limit window resets.
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    DiscoverRateLimited:
+      description: >-
+        Discover refresh rate limit exceeded (6 per 15 minutes per user, 15 per
+        15 minutes household). The `error` field is a user-readable sentence;
+        retry after the advertised delay.
+      headers:
+        Retry-After:
+          description: Seconds until the rate-limit window resets.
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+    LLMRateLimited:
+      description: >-
+        AI extraction, tag indexing, or embedding backfill rate limit exceeded
+        (20 per 15 minutes per user, 40 per 15 minutes household). The `error`
+        field is a user-readable sentence; retry after the advertised delay.
+      headers:
+        Retry-After:
+          description: Seconds until the rate-limit window resets.
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
   schemas:
     User:
       type: object
@@ -1329,8 +1378,10 @@ paths:
       summary: Sign in with email and password
       description: >-
         Failed attempts are throttled per normalized email and per client
-        address (the peer address, or the rightmost `X-Forwarded-For` entry
-        only when the peer is loopback). A session cookie presented with a
+        address. Loopback and `ONSHELF_TRUSTED_PROXIES` IPs/CIDRs are trusted:
+        for a trusted peer, `X-Forwarded-For` is walked right-to-left to the
+        first untrusted address; malformed or exhausted chains fall back to
+        the peer. Untrusted peers cannot supply forwarding headers. A session cookie presented with a
         successful sign-in is revoked before the new session is issued.
       security: []
       responses:
@@ -1771,6 +1822,7 @@ paths:
         "401": { description: Authentication required }
         "403": { description: Admin access required }
         "409": { description: Embeddings are disabled }
+        "429": { $ref: "#/components/responses/LLMRateLimited" }
   /household/reranker:
     get:
       summary: Get reranker provider settings (admin only)
@@ -1935,6 +1987,7 @@ paths:
                   error:
                     type: string
                     description: Redacted upstream failure when an enabled lookup failed.
+        "429": { $ref: "#/components/responses/MetadataRateLimited" }
   /discover:
     get:
       summary: Caller's cached Discover rail (SQLite only; no LLM or Open Library calls)
@@ -1972,6 +2025,7 @@ paths:
       responses:
         "202": { description: Refresh queued }
         "401": { description: Authentication required }
+        "429": { $ref: "#/components/responses/DiscoverRateLimited" }
   /discover/{id}/dismiss:
     post:
       summary: Dismiss one of the caller's candidates and remember the dismissal
@@ -2298,6 +2352,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429": { $ref: "#/components/responses/MetadataRateLimited" }
   /works/{id}/tags/index:
     post:
       summary: Queue a visible work for LLM subject/index tag generation
@@ -2323,6 +2378,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429": { $ref: "#/components/responses/LLMRateLimited" }
   /works/tags/backfill:
     post:
       summary: Queue LLM tag indexing for visible works without index tags
@@ -2352,6 +2408,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429": { $ref: "#/components/responses/LLMRateLimited" }
   /works/{id}/impression/extract:
     post:
       summary: Re-extract the caller's impression from their reflection with the configured LLM provider
@@ -2379,6 +2436,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429": { $ref: "#/components/responses/LLMRateLimited" }
   /impression-extractions/backfill:
     post:
       summary: Queue extraction for the caller's reflections that have no impression
@@ -2404,6 +2462,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429": { $ref: "#/components/responses/LLMRateLimited" }
   /content-warnings:
     get:
       summary: List OpenWarnings canonical vocabulary and caller-visible label counts
@@ -2869,6 +2928,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429": { $ref: "#/components/responses/MetadataRateLimited" }
   /authors/{id}/photo:
     get:
       summary: Serve cached author headshot image
@@ -3036,6 +3096,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429": { $ref: "#/components/responses/MetadataRateLimited" }
   /series/{id}/volumes/{position}/wishlist:
     post:
       summary: Add an enriched missing series volume as a not-owned TBR work
@@ -3227,11 +3288,7 @@ paths:
         "400": { description: Malformed upload or CSV, or row limit exceeded }
         "401": { description: Authentication required }
         "413": { description: Request exceeds 25 MiB }
-        "429":
-          description: Too many concurrent imports in progress
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ImportRateLimited" }
   /import/goodreads:
     post:
       summary: Idempotent Goodreads CSV import
@@ -3256,11 +3313,7 @@ paths:
         "400": { description: Malformed upload or CSV, or row limit exceeded }
         "401": { description: Authentication required }
         "413": { description: Request exceeds 25 MiB }
-        "429":
-          description: Too many concurrent imports in progress
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ImportRateLimited" }
   /import/isbns:
     post:
       summary: Idempotent bulk ISBN import for the caller
@@ -3294,11 +3347,7 @@ paths:
         "400": { description: Invalid format, malformed upload, or ISBN token limit exceeded }
         "401": { description: Authentication required }
         "413": { description: Request exceeds 25 MiB }
-        "429":
-          description: Too many concurrent imports in progress
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "429": { $ref: "#/components/responses/ImportRateLimited" }
   /export/storygraph:
     get:
       summary: Download the caller's library as a StoryGraph-shaped CSV (lossy; includes caller reflection)

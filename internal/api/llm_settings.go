@@ -40,6 +40,7 @@ func (s *Server) handlePutLLMSettings(w http.ResponseWriter, r *http.Request) {
 		writeLLMErr(w, err)
 		return
 	}
+	s.audit(r, "settings.llm.update", "success", "")
 	if st.Enabled && s.cfg.Extractor != nil {
 		s.cfg.Extractor.Notify()
 	}

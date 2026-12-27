@@ -109,6 +109,10 @@ func runServe() {
 	if err != nil {
 		log.Fatalf("load master key: %v", err)
 	}
+	trustedProxies, err := api.ParseTrustedProxies(os.Getenv("ONSHELF_TRUSTED_PROXIES"))
+	if err != nil {
+		log.Fatalf("configure ONSHELF_TRUSTED_PROXIES: %v", err)
+	}
 	addr := resolveListenAddr(os.Getenv)
 	cookieSecure := os.Getenv("ONSHELF_COOKIE_SECURE") == "1"
 	sso, err := ssoProviderFromEnv(os.Getenv)
@@ -208,6 +212,7 @@ func runServe() {
 		Reranker:         rerankerStore,
 		EmbeddingIndexer: embeddingIndexer,
 		CookieSecure:     cookieSecure,
+		TrustedProxies:   trustedProxies,
 		SSO:              sso,
 		DiscoverNotify:   discoverWorker.Notify,
 		ReleaseChecker:   version.NewReleaseChecker(),

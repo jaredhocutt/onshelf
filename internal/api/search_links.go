@@ -34,5 +34,6 @@ func (s *Server) handleSetHouseholdSearchLinks(w http.ResponseWriter, r *http.Re
 		mapErr(w, err)
 		return
 	}
+	s.audit(r, "settings.search_links.update", "success", "")
 	writeJSON(w, http.StatusOK, householdSearchLinksPayload{Links: saved})
 }
