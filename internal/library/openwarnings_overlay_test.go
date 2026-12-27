@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -577,5 +578,87 @@ func TestCheckBookUnownedOverlaysAndPrivateWishlistIsolation(t *testing.T) {
 	}
 	if res.Candidates[2].ContentWarningStatus != library.ContentWarningStatusUnreviewed || res.Candidates[2].ContentWarnings == nil || len(res.Candidates[2].ContentWarnings) != 0 {
 		t.Fatalf("candidate[2] overlay unexpected: %+v", res.Candidates[2].CheckVerdict)
+	}
+}
+
+func TestOpenWarningsOfflineISBNSelectionParity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	rel := makeRelease(t, "1.0.0", func(c *sql.DB) {
+		seedBook(t, c, "b-979-order", "Dataset Only Title", "Dataset Author", "has_warnings", [2]string{"isbn13", "9798212345675"})
+		seedWarning(t, c, "b-979-order", "ow.fire", "Fire", "Disasters", "moderate", 0, "btw", "indexed 979")
+
+		seedBook(t, c, "b-979-tie", "Another Dataset Title", "Other Author", "has_warnings", [2]string{"isbn13", "9798200000012"})
+		seedWarning(t, c, "b-979-tie", "ow.storm", "Storm", "Disasters", "minor", 0, "btw", "tiebreak 979")
+	})
+	env := newOverlayEnv(t, rel)
+
+	wOrder, err := env.store.CreateWork(ctx, env.alice, library.CreateWorkInput{Title: "Unmatched Local Title", Owned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wTie, err := env.store.CreateWork(ctx, env.alice, library.CreateWorkInput{Title: "Unmatched Tie Title", Owned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First-added ISBN-13-only edition has the indexed 979 ISBN; later edition is lexically smaller and unindexed.
+	// Tied-timestamp editions insert unindexed ed-b before indexed ed-a so id ASC breaks the tie identically online and offline.
+	editions := []struct {
+		id, workID, isbn13 string
+		createdAt          int64
+	}{
+		{"ed-first", wOrder.ID, "9798212345675", 1},
+		{"ed-later", wOrder.ID, "9791234567896", 2},
+		{"ed-b", wTie.ID, "9791200000013", 5},
+		{"ed-a", wTie.ID, "9798200000012", 5},
+	}
+	for _, ed := range editions {
+		if _, err := env.conn.ExecContext(ctx, `INSERT INTO editions(id, work_id, isbn10, isbn13, created_at) VALUES (?, ?, '', ?, ?)`,
+			ed.id, ed.workID, ed.isbn13, ed.createdAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	offline, err := env.store.OfflineWorks(ctx, env.alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]library.OfflineWork, len(offline))
+	for _, w := range offline {
+		byID[w.ID] = w
+	}
+
+	for _, tc := range []struct {
+		workID    string
+		wantID    string
+		wantLabel string
+		wantISBNs []string
+	}{
+		{wOrder.ID, "ow.fire", "Fire", []string{"9791234567896", "9798212345675"}},
+		{wTie.ID, "ow.storm", "Storm", []string{"9791200000013", "9798200000012"}},
+	} {
+		detail, err := env.store.GetWork(ctx, env.alice, tc.workID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if detail.ContentWarningStatus != library.ContentWarningStatusHasWarnings ||
+			len(detail.ContentWarnings) != 1 ||
+			detail.ContentWarnings[0].WarningID != tc.wantID ||
+			detail.ContentWarnings[0].Label != tc.wantLabel ||
+			detail.ContentWarnings[0].Origin != library.ContentWarningOriginOpenWarnings {
+			t.Fatalf("online %s got status=%q warnings=%+v, want %s", tc.workID, detail.ContentWarningStatus, detail.ContentWarnings, tc.wantID)
+		}
+		off := byID[tc.workID]
+		if off.ContentWarningStatus != library.ContentWarningStatusHasWarnings ||
+			len(off.ContentWarnings) != 1 ||
+			off.ContentWarnings[0].WarningID != tc.wantID ||
+			off.ContentWarnings[0].Label != tc.wantLabel ||
+			off.ContentWarnings[0].Origin != library.ContentWarningOriginOpenWarnings {
+			t.Fatalf("offline %s got status=%q warnings=%+v, want %s", tc.workID, off.ContentWarningStatus, off.ContentWarnings, tc.wantID)
+		}
+		if !slices.Equal(off.ISBN13s, tc.wantISBNs) || len(off.ISBN10s) != 0 {
+			t.Fatalf("offline %s ISBN lists got13=%v got10=%v, want13=%v empty10", tc.workID, off.ISBN13s, off.ISBN10s, tc.wantISBNs)
+		}
 	}
 }

@@ -11,7 +11,7 @@ import (
 func (s *Store) loadEditions(ctx context.Context, workID string) ([]Edition, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, work_id, isbn10, isbn13, asin, format, title, publisher, published_year, page_count, duration_seconds, language
-		FROM editions WHERE work_id = ? ORDER BY created_at ASC
+		FROM editions WHERE work_id = ? ORDER BY created_at ASC, id ASC
 	`, workID)
 	if err != nil {
 		return nil, err

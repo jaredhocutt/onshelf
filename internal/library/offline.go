@@ -25,6 +25,8 @@ type OfflineWork struct {
 	Headline             string                  `json:"headline"`
 	ContentWarnings      []OfflineContentWarning `json:"content_warnings"`
 	ContentWarningStatus string                  `json:"content_warning_status"`
+	primaryISBN10        string
+	primaryISBN13        string
 }
 
 // OfflineWorks lists the caller's entire visible library, without upstream lookups.
@@ -212,6 +214,7 @@ func (s *Store) loadOfflineISBNs(ctx context.Context, userID string, out []Offli
 		JOIN works w ON w.id = e.work_id
 		WHERE `+visibleWork+`
 		  AND (e.isbn10 != '' OR e.isbn13 != '' OR e.asin != '')
+		ORDER BY e.work_id ASC, e.created_at ASC, e.id ASC
 	`, userID, userID, userID, userID)
 	if err != nil {
 		return fmt.Errorf("load offline editions: %w", err)
@@ -224,8 +227,15 @@ func (s *Store) loadOfflineISBNs(ctx context.Context, userID string, out []Offli
 			return fmt.Errorf("scan offline edition: %w", err)
 		}
 		if idx, ok := index[workID]; ok {
-			appendOfflineISBN(&out[idx], isbn10, isbn13)
-			appendOfflineASIN(&out[idx], asin)
+			w := &out[idx]
+			if w.primaryISBN13 == "" && isbn13 != "" {
+				w.primaryISBN13 = isbn13
+			}
+			if w.primaryISBN10 == "" && isbn10 != "" {
+				w.primaryISBN10 = isbn10
+			}
+			appendOfflineISBN(w, isbn10, isbn13)
+			appendOfflineASIN(w, asin)
 		}
 	}
 	if err := rows.Err(); err != nil {
