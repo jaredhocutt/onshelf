@@ -107,12 +107,19 @@ type datasetWarningKey struct {
 	note        string
 }
 
+type datasetSubmissionKey struct {
+	datasetWarningKey
+	scope   string
+	spoiler bool
+}
+
 type contributionEvaluation struct {
 	eligible                  []OpenWarningsContributionWarning
 	excludedClosedSourceCount int
 	excludedDatasetCount      int
 	excludedIdenticalCount    int
 	identical                 map[datasetWarningKey]struct{}
+	submissionIdentical       map[datasetSubmissionKey]struct{}
 }
 
 // PrepareOpenWarningsContribution builds the public-metadata-only contribution draft
@@ -161,7 +168,7 @@ func validateContributionEntries(items []OpenWarningsContributionWarningInput, e
 		eligibleByID:  eligibleByID,
 		seenLocal:     make(map[string]struct{}, len(items)),
 		seenCanonical: make(map[string]struct{}, len(items)),
-		identical:     eval.identical,
+		identical:     eval.submissionIdentical,
 	}
 	for _, item := range items {
 		if err := v.validateAndAppend(item, out); err != nil {
@@ -175,7 +182,7 @@ type contributionEntryValidator struct {
 	eligibleByID  map[string]OpenWarningsContributionWarning
 	seenLocal     map[string]struct{}
 	seenCanonical map[string]struct{}
-	identical     map[datasetWarningKey]struct{}
+	identical     map[datasetSubmissionKey]struct{}
 }
 
 func (v *contributionEntryValidator) validateAndAppend(item OpenWarningsContributionWarningInput, out *ValidatedOpenWarningsContribution) error {
@@ -209,7 +216,7 @@ func (v *contributionEntryValidator) validateAndAppend(item OpenWarningsContribu
 		return fmt.Errorf("%w: duplicate canonical warning %q in contribution", ErrInvalidInput, elig.CanonicalID)
 	}
 	v.seenCanonical[elig.CanonicalID] = struct{}{}
-	if _, identical := v.identical[datasetWarningKey{elig.CanonicalID, severity, note}]; identical {
+	if _, identical := v.identical[datasetSubmissionKey{datasetWarningKey{elig.CanonicalID, severity, note}, scope, item.Spoiler}]; identical {
 		return fmt.Errorf("%w: warning %q is already identically present in OpenWarnings", ErrInvalidInput, elig.CanonicalID)
 	}
 	out.Warnings = append(out.Warnings, OpenWarningsContributionCanonicalEntry{
@@ -398,6 +405,7 @@ func evaluateOpenWarningsContribution(local []ContentWarning, ow *OpenWarningsRe
 		eligible:             make([]OpenWarningsContributionWarning, 0),
 		excludedDatasetCount: countUnmodifiedDatasetWarnings(local, ow, tax),
 		identical:            buildDatasetWarningKeys(ow, tax),
+		submissionIdentical:  buildDatasetSubmissionKeys(ow, tax),
 	}
 	for _, cw := range local {
 		source := strings.ToLower(strings.TrimSpace(cw.Source))
@@ -473,6 +481,29 @@ func buildDatasetWarningKeys(ow *OpenWarningsResult, tax *taxonomy.Taxonomy) map
 			severity:    normalizeContributionSeverity(rw.Severity),
 			note:        strings.TrimSpace(rw.Note),
 		}] = struct{}{}
+	}
+	return keys
+}
+
+func buildDatasetSubmissionKeys(ow *OpenWarningsResult, tax *taxonomy.Taxonomy) map[datasetSubmissionKey]struct{} {
+	keys := make(map[datasetSubmissionKey]struct{})
+	if ow == nil {
+		return keys
+	}
+	for _, rw := range ow.Warnings {
+		id := strings.TrimSpace(rw.WarningID)
+		if tw, ok := tax.ByID(id); ok {
+			id = resolveTaxonomyWarning(tw, tax).ID
+		}
+		if id == "" {
+			continue
+		}
+		for _, assertion := range rw.Assertions {
+			keys[datasetSubmissionKey{datasetWarningKey{id, normalizeContributionSeverity(assertion.Severity), strings.TrimSpace(assertion.Note)}, strings.TrimSpace(assertion.Scope), assertion.Spoiler}] = struct{}{}
+		}
+		if len(rw.Assertions) == 0 {
+			keys[datasetSubmissionKey{datasetWarningKey{id, normalizeContributionSeverity(rw.Severity), strings.TrimSpace(rw.Note)}, "", rw.Spoiler}] = struct{}{}
+		}
 	}
 	return keys
 }
