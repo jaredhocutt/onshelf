@@ -112,9 +112,17 @@ func (w *Worker) loop() {
 
 // ProcessPending refreshes every user currently due for Discover regeneration.
 func (w *Worker) ProcessPending() {
-	due, err := w.lib.ListDueDiscoverUsers(w.ctx)
+	w.RunOnce(w.ctx)
+}
+
+// RunOnce refreshes every user currently due for Discover regeneration using ctx.
+func (w *Worker) RunOnce(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	due, err := w.lib.ListDueDiscoverUsers(ctx)
 	if err != nil {
-		if w.ctx.Err() == nil {
+		if ctx.Err() == nil {
 			log.Printf("discover worker: list due users: %v", err)
 		}
 		return
@@ -122,76 +130,76 @@ func (w *Worker) ProcessPending() {
 	if len(due) == 0 {
 		return
 	}
-	client, failure, err := w.client()
+	client, failure, err := w.client(ctx)
 	if err != nil {
-		if w.ctx.Err() == nil {
+		if ctx.Err() == nil {
 			log.Printf("discover worker: load llm settings: %v", err)
 		}
 		return
 	}
 	for _, user := range due {
-		if w.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
-		w.processUser(user.UserID, client, failure)
+		w.processUser(ctx, user.UserID, client, failure)
 	}
 }
 
-func (w *Worker) processUser(userID string, client *llm.Client, llmFailure string) {
-	profile, err := w.lib.GetDiscoverProfile(w.ctx, userID)
+func (w *Worker) processUser(ctx context.Context, userID string, client *llm.Client, llmFailure string) {
+	profile, err := w.lib.GetDiscoverProfile(ctx, userID)
 	if err != nil {
-		if w.ctx.Err() == nil {
+		if ctx.Err() == nil {
 			log.Printf("discover worker: load profile %s: %v", userID, err)
 		}
 		return
 	}
 	if profile.HistoryCount < library.DiscoverMinHistory {
-		w.recordStatus(userID, library.DiscoverStatusInsufficientHistory, "", profile.HistoryCount, profile.Request)
+		w.recordStatus(ctx, userID, library.DiscoverStatusInsufficientHistory, "", profile.HistoryCount, profile.Request)
 		return
 	}
 	if client == nil {
-		w.recordStatus(userID, library.DiscoverStatusUnavailable, llmFailure, profile.HistoryCount, profile.Request)
+		w.recordStatus(ctx, userID, library.DiscoverStatusUnavailable, llmFailure, profile.HistoryCount, profile.Request)
 		return
 	}
 	if w.resolver == nil || !w.resolver.Enabled() {
-		w.recordStatus(userID, library.DiscoverStatusUnavailable, resolverDisabledError, profile.HistoryCount, profile.Request)
+		w.recordStatus(ctx, userID, library.DiscoverStatusUnavailable, resolverDisabledError, profile.HistoryCount, profile.Request)
 		return
 	}
-	ctx, cancel := context.WithTimeout(w.ctx, w.userTimeout)
+	userCtx, cancel := context.WithTimeout(ctx, w.userTimeout)
 	defer cancel()
-	suggestions, msg := suggest(ctx, client, profile)
-	if w.ctx.Err() != nil {
+	suggestions, msg := suggest(userCtx, client, profile)
+	if ctx.Err() != nil {
 		return
 	}
-	if ctx.Err() != nil {
-		w.recordTimeout(userID, profile.HistoryCount, profile.Request)
+	if userCtx.Err() != nil {
+		w.recordTimeout(ctx, userID, profile.HistoryCount, profile.Request)
 		return
 	}
 	if msg != "" {
 		log.Printf("discover worker: suggest %s: %s", userID, msg)
-		w.recordStatus(userID, library.DiscoverStatusUnavailable, msg, profile.HistoryCount, profile.Request)
+		w.recordStatus(ctx, userID, library.DiscoverStatusUnavailable, msg, profile.HistoryCount, profile.Request)
 		return
 	}
-	verified, err := w.verifySuggestions(ctx, userID, suggestions)
-	if w.ctx.Err() != nil {
-		return
-	}
+	verified, err := w.verifySuggestions(userCtx, userID, suggestions)
 	if ctx.Err() != nil {
-		w.recordTimeout(userID, profile.HistoryCount, profile.Request)
+		return
+	}
+	if userCtx.Err() != nil {
+		w.recordTimeout(ctx, userID, profile.HistoryCount, profile.Request)
 		return
 	}
 	if len(verified) == 0 && err != nil {
-		w.recordStatus(userID, library.DiscoverStatusUnavailable, resolverSearchError, profile.HistoryCount, profile.Request)
+		w.recordStatus(ctx, userID, library.DiscoverStatusUnavailable, resolverSearchError, profile.HistoryCount, profile.Request)
 		return
 	}
-	w.replaceCandidates(userID, verified, profile.HistoryCount, err != nil, profile.Request)
+	w.replaceCandidates(ctx, userID, verified, profile.HistoryCount, err != nil, profile.Request)
 }
 
-func (w *Worker) client() (*llm.Client, string, error) {
+func (w *Worker) client(ctx context.Context) (*llm.Client, string, error) {
 	if w.settings == nil {
 		return nil, discoverDisabledError, nil
 	}
-	cfg, err := w.settings.Config(w.ctx)
+	cfg, err := w.settings.Config(ctx)
 	switch {
 	case errors.Is(err, llm.ErrDecrypt):
 		return nil, err.Error(), nil
@@ -203,9 +211,12 @@ func (w *Worker) client() (*llm.Client, string, error) {
 	return llm.NewClient(cfg), "", nil
 }
 
-func (w *Worker) recordTimeout(userID string, historyCount int, served library.DiscoverRequest) {
+func (w *Worker) recordTimeout(ctx context.Context, userID string, historyCount int, served library.DiscoverRequest) {
+	if ctx.Err() != nil {
+		return
+	}
 	log.Printf("discover worker: user %s timed out after %s", userID, w.userTimeout)
-	w.recordStatus(userID, library.DiscoverStatusUnavailable, discoverTimeoutError, historyCount, served)
+	w.recordStatus(ctx, userID, library.DiscoverStatusUnavailable, discoverTimeoutError, historyCount, served)
 }
 
 func (w *Worker) verifySuggestions(ctx context.Context, userID string, suggestions []suggestion) ([]library.DiscoverCandidate, error) {
@@ -262,38 +273,38 @@ func (w *Worker) verifyOne(ctx context.Context, userID, title, author, reason st
 	}, true, nil
 }
 
-func (w *Worker) recordStatus(userID, status, lastError string, historyCount int, served library.DiscoverRequest) {
-	if w.ctx.Err() != nil {
+func (w *Worker) recordStatus(ctx context.Context, userID, status, lastError string, historyCount int, served library.DiscoverRequest) {
+	if ctx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(w.ctx, discoverDBTimeout)
+	dbCtx, cancel := context.WithTimeout(ctx, discoverDBTimeout)
 	defer cancel()
-	if err := w.lib.SetDiscoverStatus(ctx, userID, status, lastError, historyCount, served); err != nil && w.ctx.Err() == nil {
+	if err := w.lib.SetDiscoverStatus(dbCtx, userID, status, lastError, historyCount, served); err != nil && ctx.Err() == nil {
 		log.Printf("discover worker: set status %s (%s): %v", userID, status, err)
 	}
 }
 
-func (w *Worker) replaceCandidates(userID string, candidates []library.DiscoverCandidate, historyCount int, hadSearchErr bool, served library.DiscoverRequest) {
-	if w.ctx.Err() != nil {
+func (w *Worker) replaceCandidates(ctx context.Context, userID string, candidates []library.DiscoverCandidate, historyCount int, hadSearchErr bool, served library.DiscoverRequest) {
+	if ctx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(w.ctx, discoverDBTimeout)
+	dbCtx, cancel := context.WithTimeout(ctx, discoverDBTimeout)
 	defer cancel()
 	if !hadSearchErr {
-		if err := w.lib.ReplaceDiscoverCandidates(ctx, userID, candidates, historyCount, served); err != nil && w.ctx.Err() == nil {
+		if err := w.lib.ReplaceDiscoverCandidates(dbCtx, userID, candidates, historyCount, served); err != nil && ctx.Err() == nil {
 			log.Printf("discover worker: replace candidates %s: %v", userID, err)
 		}
 		return
 	}
-	replaced, err := w.lib.ReplaceDiscoverCandidatesIfAny(ctx, userID, candidates, historyCount, served)
+	replaced, err := w.lib.ReplaceDiscoverCandidatesIfAny(dbCtx, userID, candidates, historyCount, served)
 	if err != nil {
-		if w.ctx.Err() == nil {
+		if ctx.Err() == nil {
 			log.Printf("discover worker: replace candidates %s: %v", userID, err)
 		}
 		return
 	}
 	if !replaced {
-		w.recordStatus(userID, library.DiscoverStatusUnavailable, resolverSearchError, historyCount, served)
+		w.recordStatus(ctx, userID, library.DiscoverStatusUnavailable, resolverSearchError, historyCount, served)
 	}
 }
 
