@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -26,7 +25,7 @@ func TestHouseholdEmbeddingSettingsAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	store, err := llm.NewEmbeddingStore(ctx, conn, dir)
+	store, err := llm.NewEmbeddingStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,11 +190,7 @@ func TestHouseholdEmbeddingSettingsAPI(t *testing.T) {
 	}
 
 	// A key that no longer decrypts: GET stays redacted, test reports a 409 to re-save the key.
-	otherDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(otherDir, llm.EmbeddingKeyFileName), bytes.Repeat([]byte{9}, 32), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	foreign, err := llm.NewEmbeddingStore(ctx, conn, otherDir)
+	foreign, err := llm.NewEmbeddingStore(conn, foreignMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}

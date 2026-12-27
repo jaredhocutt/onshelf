@@ -21,6 +21,7 @@ import (
 	"github.com/jduncan-rva/onshelf/internal/library"
 	"github.com/jduncan-rva/onshelf/internal/llm"
 	"github.com/jduncan-rva/onshelf/internal/metadata"
+	"github.com/jduncan-rva/onshelf/internal/secretkey"
 )
 
 type testEnv struct {
@@ -42,7 +43,11 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
-	settings, err := llm.NewStore(ctx, conn, dir)
+	masterKey, err := secretkey.NewMasterKey(bytes.Repeat([]byte{1}, secretkey.Size))
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := llm.NewStore(conn, masterKey)
 	if err != nil {
 		t.Fatalf("new llm store: %v", err)
 	}

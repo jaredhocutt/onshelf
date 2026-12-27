@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -24,7 +23,7 @@ func TestHouseholdRerankerSettingsAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	store, err := llm.NewRerankerStore(t.Context(), conn, dir)
+	store, err := llm.NewRerankerStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +119,7 @@ func TestHouseholdRerankerSettingsDecryptRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	store, err := llm.NewRerankerStore(t.Context(), conn, dir)
+	store, err := llm.NewRerankerStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,11 +172,7 @@ func TestHouseholdRerankerSettingsDecryptRecovery(t *testing.T) {
 	}
 	b64Cipher := base64.StdEncoding.EncodeToString(ciphertext)
 
-	otherDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(otherDir, llm.RerankerKeyFileName), bytes.Repeat([]byte{9}, 32), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	foreign, err := llm.NewRerankerStore(t.Context(), conn, otherDir)
+	foreign, err := llm.NewRerankerStore(conn, foreignMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}

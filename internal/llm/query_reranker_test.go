@@ -60,7 +60,7 @@ func TestQueryRerankerCacheAndFailures(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(out)
 	}))
 	t.Cleanup(srv.Close)
-	store, err := NewRerankerStore(ctx, conn, dir)
+	store, err := NewRerankerStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}

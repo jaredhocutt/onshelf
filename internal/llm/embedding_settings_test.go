@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,7 +21,7 @@ func newTestEmbeddingStore(t *testing.T) (*EmbeddingStore, *sql.DB, string) {
 		t.Fatalf("open db: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	store, err := NewEmbeddingStore(context.Background(), conn, dir)
+	store, err := NewEmbeddingStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatalf("new embedding store: %v", err)
 	}
@@ -41,7 +40,7 @@ func rawEmbeddingKey(t *testing.T, conn *sql.DB) []byte {
 func TestEmbeddingStoreKeyEncryptKeepReplaceClear(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	store, conn, dir := newTestEmbeddingStore(t)
+	store, conn, _ := newTestEmbeddingStore(t)
 
 	if st, err := store.Get(ctx); err != nil || st != (EmbeddingSettings{}) {
 		t.Fatalf("defaults = %+v, %v", st, err)
@@ -64,8 +63,8 @@ func TestEmbeddingStoreKeyEncryptKeepReplaceClear(t *testing.T) {
 	if cfg, err := store.Config(ctx); err != nil || cfg.apiKey != secret {
 		t.Fatalf("config key = %q, %v", cfg.apiKey, err)
 	}
-	// The chat LLM settings are a separate slot and key file.
-	chat, err := NewStore(ctx, conn, dir)
+	// The chat LLM settings are a separate slot and key purpose.
+	chat, err := NewStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,19 +87,8 @@ func TestEmbeddingStoreKeyEncryptKeepReplaceClear(t *testing.T) {
 		t.Fatalf("replaced key = %q, %v", cfg.apiKey, err)
 	}
 
-	// A missing key file with a stored key fails loudly; a foreign key cannot decrypt.
-	keyPath := filepath.Join(dir, EmbeddingKeyFileName)
-	if err := os.Remove(keyPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NewEmbeddingStore(ctx, conn, dir); err == nil {
-		t.Fatal("expected missing key error with stored api key")
-	}
-	otherDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(otherDir, EmbeddingKeyFileName), bytes.Repeat([]byte{7}, 32), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	other, err := NewEmbeddingStore(ctx, conn, otherDir)
+	// A different master key does not gate construction but cannot decrypt.
+	other, err := NewEmbeddingStore(conn, otherMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,15 +96,12 @@ func TestEmbeddingStoreKeyEncryptKeepReplaceClear(t *testing.T) {
 		t.Fatalf("foreign key decrypt: %v", err)
 	}
 
-	// Clear: the key file is no longer required.
+	// Clear.
 	if st, err = other.Save(ctx, EmbeddingUpdate{APIKey: ptr("")}); err != nil || st.APIKeySet {
 		t.Fatalf("clear = %+v, %v", st, err)
 	}
 	if rawEmbeddingKey(t, conn) != nil {
 		t.Fatal("clear left ciphertext behind")
-	}
-	if _, err := NewEmbeddingStore(ctx, conn, dir); err != nil {
-		t.Fatalf("reopen without stored key: %v", err)
 	}
 }
 

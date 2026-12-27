@@ -1,14 +1,11 @@
 package llm
 
 import (
-	"context"
 	"database/sql"
 	"errors"
-)
 
-// RerankerKeyFileName is the AES-256 key file (in the data dir) protecting the
-// stored reranker API key, separate from the chat and embedding keys.
-const RerankerKeyFileName = "reranker.key"
+	"github.com/jduncan-rva/onshelf/internal/secretkey"
+)
 
 // ErrRerankerDecrypt reports a stored reranker API key that no longer decrypts.
 var ErrRerankerDecrypt = errors.New("stored reranker api key could not be decrypted; save a new key")
@@ -16,7 +13,7 @@ var ErrRerankerDecrypt = errors.New("stored reranker api key could not be decryp
 var rerankerSpec = providerSpec{
 	label:      "reranker",
 	table:      "household_reranker_settings",
-	keyFile:    RerankerKeyFileName,
+	purpose:    secretkey.PurposeReranker,
 	aad:        []byte("onshelf:household_reranker_settings:api_key"),
 	decryptErr: ErrRerankerDecrypt,
 }
@@ -30,8 +27,7 @@ type (
 	RerankerStore = ProviderStore
 )
 
-// NewRerankerStore loads or creates <dataDir>/reranker.key. It fails explicitly
-// when an encrypted API key is stored but the key file is missing or corrupt.
-func NewRerankerStore(ctx context.Context, conn *sql.DB, dataDir string) (*RerankerStore, error) {
-	return newProviderStore(ctx, conn, dataDir, rerankerSpec)
+// NewRerankerStore derives the reranker API key encryption key from the master key.
+func NewRerankerStore(conn *sql.DB, masterKey *secretkey.MasterKey) (*RerankerStore, error) {
+	return newProviderStore(conn, masterKey, rerankerSpec)
 }

@@ -168,7 +168,7 @@ func TestServiceInitialSyncFilteringAndMatching(t *testing.T) {
 	svc, err := NewService(Config{
 		DB:             fx.conn,
 		Library:        fx.lib,
-		DataDir:        fx.dir,
+		MasterKey:      testMasterKey(t),
 		AllowedURLsEnv: mock.srv.URL + "/abs/",
 		Now:            fx.now,
 		OnWorksSynced:  func() { syncedNotifications.Add(1) },
@@ -250,7 +250,7 @@ func TestServiceCompletionFailureRetentionAndUnlink(t *testing.T) {
 		t.Fatalf("seed work: %v", err)
 	}
 	svc, err := NewService(Config{
-		DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: mock.srv.URL + "/abs/", Now: fx.now,
+		DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: mock.srv.URL + "/abs/", Now: fx.now,
 	})
 	if err != nil {
 		t.Fatalf("new service: %v", err)
@@ -412,7 +412,7 @@ func TestServiceMultiUserIndependenceOverlapAndCancellation(t *testing.T) {
 	svc, err := NewService(Config{
 		DB:             fx.conn,
 		Library:        fx.lib,
-		DataDir:        fx.dir,
+		MasterKey:      testMasterKey(t),
 		AllowedURLsEnv: gate.srv.URL,
 		PollInterval:   35 * time.Millisecond,
 		Now:            fx.now,
@@ -499,7 +499,7 @@ func TestServiceSaveCredentialsRejectsControlChars(t *testing.T) {
 	svc, err := NewService(Config{
 		DB:             fx.conn,
 		Library:        fx.lib,
-		DataDir:        fx.dir,
+		MasterKey:      testMasterKey(t),
 		AllowedURLsEnv: mock.srv.URL + "/abs",
 		Now:            fx.now,
 	})
@@ -640,7 +640,7 @@ func TestServiceSubsequentSyncSkipsFetchItem(t *testing.T) {
 
 	var notifies atomic.Int32
 	svc, err := NewService(Config{
-		DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: mock.srv.URL, Now: fx.now,
+		DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: mock.srv.URL, Now: fx.now,
 		OnWorksSynced: func() { notifies.Add(1) },
 	})
 	if err != nil {
@@ -731,7 +731,7 @@ func TestServiceIncrementalSyncConvergesAcrossTimeouts(t *testing.T) {
 
 	var notifies atomic.Int32
 	svc, err := NewService(Config{
-		DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: mock.srv.URL,
+		DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: mock.srv.URL,
 		// The mock controls how many items finish per pass and blocks the next
 		// until cancellation. Leave time for HTTP and SQLite under parallel CI.
 		SyncTimeout: 3 * time.Second, Now: fx.now,
@@ -957,7 +957,7 @@ func TestServicePreemptBackgroundPollOnRotateAndUnlink(t *testing.T) {
 	gate := startPreemptGateServer(t)
 
 	svc, err := NewService(Config{
-		DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: gate.srv.URL,
+		DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: gate.srv.URL,
 		PollInterval: 30 * time.Millisecond, SyncTimeout: 5 * time.Second, Now: fx.now,
 	})
 	if err != nil {
@@ -1113,7 +1113,7 @@ func TestServiceDuplicateProgressExistingRunUsesNewest(t *testing.T) {
 
 			var notifies atomic.Int32
 			svc, err := NewService(Config{
-				DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: mock.srv.URL,
+				DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: mock.srv.URL,
 				Now: fx.now, OnWorksSynced: func() { notifies.Add(1) },
 			})
 			if err != nil {
@@ -1185,7 +1185,7 @@ func TestServicePartialLocalPersistenceFailureAndRetry(t *testing.T) {
 	const secretToken = "tok_secret_partial_fail"
 	var notifies atomic.Int32
 	svc, err := NewService(Config{
-		DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: mock.srv.URL,
+		DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: mock.srv.URL,
 		Now: fx.now, OnWorksSynced: func() { notifies.Add(1) },
 	})
 	if err != nil {
@@ -1321,7 +1321,7 @@ func TestServiceMalformedItemResponseFailsSync(t *testing.T) {
 			t.Cleanup(srv.Close)
 
 			svc, err := NewService(Config{
-				DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: srv.URL, Now: fx.now,
+				DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: srv.URL, Now: fx.now,
 			})
 			if err != nil {
 				t.Fatalf("new service: %v", err)
@@ -1394,7 +1394,7 @@ func TestServiceMalformedItemResponseFailsSync(t *testing.T) {
 		t.Cleanup(srv.Close)
 
 		svc, err := NewService(Config{
-			DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: srv.URL, Now: fx.now,
+			DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: srv.URL, Now: fx.now,
 		})
 		if err != nil {
 			t.Fatalf("new service: %v", err)
@@ -1474,7 +1474,7 @@ func TestServiceRecordSyncSuccessFailureAndIdempotentRetry(t *testing.T) {
 
 	var notifies atomic.Int32
 	svc, err := NewService(Config{
-		DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: upstream.URL,
+		DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: upstream.URL,
 		Now: fx.now, OnWorksSynced: func() { notifies.Add(1) },
 	})
 	if err != nil {
@@ -1595,7 +1595,7 @@ func TestServiceAllowlistRevocationBlocksCallsAndPreservesStatus(t *testing.T) {
 	svc1, err := NewService(Config{
 		DB:             fx.conn,
 		Library:        fx.lib,
-		DataDir:        fx.dir,
+		MasterKey:      testMasterKey(t),
 		AllowedURLsEnv: upstream.URL,
 		Now:            fx.now,
 	})
@@ -1617,7 +1617,7 @@ func TestServiceAllowlistRevocationBlocksCallsAndPreservesStatus(t *testing.T) {
 	svc2, err := NewService(Config{
 		DB:             fx.conn,
 		Library:        fx.lib,
-		DataDir:        fx.dir,
+		MasterKey:      testMasterKey(t),
 		AllowedURLsEnv: "https://other.example",
 		Now:            fx.now,
 	})
@@ -1767,7 +1767,7 @@ func TestServiceProgressSeriesIngestionOverridesAndIdempotency(t *testing.T) {
 
 	var notifies atomic.Int32
 	svc, err := NewService(Config{
-		DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: mock.srv.URL, Now: fx.now,
+		DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: mock.srv.URL, Now: fx.now,
 		OnWorksSynced: func() { notifies.Add(1) },
 	})
 	if err != nil {

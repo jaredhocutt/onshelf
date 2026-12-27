@@ -84,7 +84,7 @@ func TestEmbeddingIndexerCatalogOnlyHashSkipModelChangeAndBackoff(t *testing.T) 
 	}
 	ids := []string{w1.ID, w2.ID}
 
-	settings, err := NewEmbeddingStore(ctx, conn, dir)
+	settings, err := NewEmbeddingStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +261,7 @@ func newIndexerFixture(t *testing.T, n int, handler http.HandlerFunc) *indexerFi
 			t.Fatal(err)
 		}
 	}
-	settings, err := NewEmbeddingStore(ctx, conn, dir)
+	settings, err := NewEmbeddingStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}

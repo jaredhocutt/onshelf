@@ -2,237 +2,176 @@ package secretkey
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
-	"log"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 )
 
-func TestLoadCreatesReusesAndSeals(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), "nested", "test.key")
-	box, err := Load(path, false)
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 || info.Size() != Size {
-		t.Fatalf("unexpected key file: info=%v err=%v", info, err)
-	}
-	blob, err := box.Seal([]byte("secret"), []byte("aad"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	again, err := Load(path, true)
-	if err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-	if plain, err := again.Open(blob, []byte("aad")); err != nil || string(plain) != "secret" {
-		t.Fatalf("open after reload = %q, %v", plain, err)
-	}
-	if _, err := again.Open(blob, []byte("other")); !errors.Is(err, ErrDecrypt) {
-		t.Fatalf("AAD mismatch: %v", err)
-	}
-	if _, err := again.Open(blob[:4], []byte("aad")); !errors.Is(err, ErrDecrypt) {
-		t.Fatalf("short blob: %v", err)
-	}
+func env(vals map[string]string) func(string) string {
+	return func(k string) string { return vals[k] }
 }
 
-func TestLoadRequiredMissingAndCorrupt(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	path := filepath.Join(dir, "test.key")
-	if _, err := Load(path, true); err == nil {
-		t.Fatal("expected missing required key error")
-	}
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("required key must not be regenerated: %v", err)
-	}
-	if err := os.WriteFile(path, []byte("short"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(path, false); err == nil {
-		t.Fatal("expected corrupt key error")
-	}
-	if err := os.Mkdir(filepath.Join(dir, "d.key"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(filepath.Join(dir, "d.key"), false); err == nil {
-		t.Fatal("expected directory key error")
-	}
-}
-
-func TestCreateWithPartialWriteLeavesNothing(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	path := filepath.Join(dir, "test.key")
-	errInjected := errors.New("injected sync failure")
-	partialWrite := func(f *os.File, key []byte) error {
-		_, _ = f.Write(key[:8])
-		return errInjected
-	}
-	if _, err := createWith(path, partialWrite, syncDir); !errors.Is(err, errInjected) {
-		t.Fatalf("expected injected failure, got %v", err)
-	}
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("key file must not exist after failed creation: %v", err)
-	}
-	if leftovers, _ := filepath.Glob(filepath.Join(dir, "test.key.tmp-*")); len(leftovers) != 0 {
-		t.Fatalf("temp key files left behind: %v", leftovers)
-	}
-	if err := os.WriteFile(path+".tmp-stray", []byte("partial"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(path, false); err != nil {
-		t.Fatalf("retry after failed creation: %v", err)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) != Size || bytes.Equal(raw, make([]byte, Size)) {
-		t.Fatalf("expected full random key after retry: len=%d err=%v", len(raw), err)
-	}
-	// A second creation never overwrites the published key.
-	if _, err := createWith(path, writeAndSync, syncDir); err == nil {
-		t.Fatal("expected concurrent-create error when key exists")
-	}
-}
-
-func TestLoadWarnsOnLooseKeyMode(t *testing.T) {
-	// Not parallel: swaps the global log writer.
-	path := filepath.Join(t.TempDir(), "loose.key")
-	if err := os.WriteFile(path, bytes.Repeat([]byte{1}, Size), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(path, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	if _, err := Load(path, true); err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	if out := buf.String(); !strings.Contains(out, "loose.key") || !strings.Contains(out, "chmod 600") {
-		t.Fatalf("warning = %q", out)
-	}
-}
-
-func TestLoadCreatesPrivateDir(t *testing.T) {
-	t.Parallel()
-	dir := filepath.Join(t.TempDir(), "new")
-	if _, err := Load(filepath.Join(dir, "k.key"), false); err != nil {
-		t.Fatal(err)
-	}
-	if info, err := os.Stat(dir); err != nil || info.Mode().Perm()&0o077 != 0 {
-		t.Fatalf("dir mode: %v %v", info, err)
-	}
-}
-
-func recordSyncs(t *testing.T, path string, fail map[string]error) (dirSyncer, *[]string) {
+func writeKey(t *testing.T, dir string, raw []byte) string {
 	t.Helper()
-	var synced []string
-	return func(dir string) error {
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("dir %s synced before key publication: %v", dir, err)
+	path := filepath.Join(dir, "master.key")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoadMasterKeySources(t *testing.T) {
+	t.Parallel()
+	raw := bytes.Repeat([]byte{0xA5}, Size)
+	dataDir := filepath.Join(t.TempDir(), "data")
+	path := writeKey(t, t.TempDir(), raw)
+
+	fromFile, err := LoadMasterKey(env(map[string]string{EnvFile: path}), dataDir)
+	if err != nil {
+		t.Fatalf("file source: %v", err)
+	}
+	fromB64, err := LoadMasterKey(env(map[string]string{EnvBase64: base64.StdEncoding.EncodeToString(raw) + "\n"}), dataDir)
+	if err != nil {
+		t.Fatalf("base64 source: %v", err)
+	}
+	if fromFile.key != fromB64.key || !bytes.Equal(fromFile.key[:], raw) {
+		t.Fatal("file and base64 sources must yield the same key")
+	}
+	if _, err := os.Stat(dataDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("loading must not create the data dir: %v", err)
+	}
+}
+
+func TestLoadMasterKeyRejections(t *testing.T) {
+	t.Parallel()
+	secret := bytes.Repeat([]byte{0x5A}, Size)
+	secretB64 := base64.StdEncoding.EncodeToString(secret)
+	outside := t.TempDir()
+	dataDir := t.TempDir()
+	good := writeKey(t, outside, secret)
+	short := filepath.Join(outside, "short.key")
+	long := filepath.Join(outside, "long.key")
+	if err := os.WriteFile(short, secret[:31], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(long, append(append([]byte{}, secret...), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inData := writeKey(t, dataDir, secret)
+	link := filepath.Join(outside, "link.key")
+	if err := os.Symlink(inData, link); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := filepath.Join(outside, "unreadable.key")
+	if err := os.WriteFile(unreadable, secret, 0o000); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"missing", nil, "master key is required"},
+		{"dual", map[string]string{EnvFile: good, EnvBase64: secretB64}, "set exactly one"},
+		{"file absent", map[string]string{EnvFile: filepath.Join(outside, "nope.key")}, EnvFile},
+		{"file is dir", map[string]string{EnvFile: outside}, "not a regular file"},
+		{"file short", map[string]string{EnvFile: short}, "got 31"},
+		{"file long", map[string]string{EnvFile: long}, "more than 32"},
+		{"file in data dir", map[string]string{EnvFile: inData}, "outside ONSHELF_DATA_DIR"},
+		{"symlink into data dir", map[string]string{EnvFile: link}, "outside ONSHELF_DATA_DIR"},
+		{"base64 malformed", map[string]string{EnvBase64: secretB64[:43] + "!"}, "not valid standard Base64"},
+		{"base64 url alphabet", map[string]string{EnvBase64: base64.URLEncoding.EncodeToString(bytes.Repeat([]byte{0xFF}, Size))}, "not valid standard Base64"},
+		{"base64 unpadded", map[string]string{EnvBase64: base64.RawStdEncoding.EncodeToString(secret)}, "not valid standard Base64"},
+		{"base64 wrong length", map[string]string{EnvBase64: base64.StdEncoding.EncodeToString(secret[:16])}, "got 16"},
+	}
+	if os.Geteuid() != 0 {
+		cases = append(cases, struct {
+			name string
+			env  map[string]string
+			want string
+		}{"file unreadable", map[string]string{EnvFile: unreadable}, "open key file"})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m, err := LoadMasterKey(env(tc.env), dataDir)
+			if err == nil {
+				t.Fatalf("expected rejection, got %v", m)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, tc.want) {
+				t.Fatalf("error %q missing %q", msg, tc.want)
+			}
+			if strings.Contains(msg, secretB64) || strings.Contains(msg, secretB64[:12]) || bytes.Contains([]byte(msg), secret[:8]) {
+				t.Fatalf("error leaks key material: %q", msg)
+			}
+		})
+	}
+}
+
+func TestMasterKeyPurposeIsolation(t *testing.T) {
+	t.Parallel()
+	m, err := NewMasterKey(bytes.Repeat([]byte{3}, Size))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := m.String(); strings.Contains(s, "\x03") || !strings.Contains(s, "redacted") {
+		t.Fatalf("String must redact: %q", s)
+	}
+	purposes := []Purpose{PurposeAudiobookshelf, PurposeLLM, PurposeEmbedding, PurposeReranker}
+	aad := []byte("shared-aad")
+	plain := []byte("token-value")
+	for _, sealP := range purposes {
+		sealer, err := m.Box(sealP)
+		if err != nil {
+			t.Fatal(err)
 		}
-		synced = append(synced, dir)
-		return fail[dir]
-	}, &synced
-}
-
-func TestCreateSyncsCreatedDirsLeafToBoundary(t *testing.T) {
-	t.Parallel()
-	root, err := filepath.EvalSymlinks(t.TempDir())
+		blob, err := sealer.Seal(plain, aad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, err := sealer.Seal(plain, aad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(blob, again) {
+			t.Fatalf("%s: nonces must be fresh", sealP)
+		}
+		for _, openP := range purposes {
+			opener, err := m.Box(openP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := opener.Open(blob, aad)
+			if sealP == openP {
+				if err != nil || !bytes.Equal(got, plain) {
+					t.Fatalf("%s round-trip: %q, %v", sealP, got, err)
+				}
+				if _, err := opener.Open(blob, []byte("other-aad")); !errors.Is(err, ErrDecrypt) {
+					t.Fatalf("%s: wrong AAD must fail, got %v", sealP, err)
+				}
+				continue
+			}
+			if !errors.Is(err, ErrDecrypt) {
+				t.Fatalf("sealed %s opened as %s: want ErrDecrypt, got %v", sealP, openP, err)
+			}
+		}
+	}
+	other, err := NewMasterKey(bytes.Repeat([]byte{4}, Size))
 	if err != nil {
 		t.Fatal(err)
 	}
-	errAbove := errors.New("must not touch pre-existing ancestors")
-	path := filepath.Join(root, "a", "b", "test.key")
-	sync, synced := recordSyncs(t, path, map[string]error{filepath.Dir(root): errAbove})
-	if _, err := createWith(path, writeAndSync, sync); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{filepath.Join(root, "a", "b"), filepath.Join(root, "a"), root}
-	if !slices.Equal(*synced, want) {
-		t.Fatalf("synced %v, want %v", *synced, want)
-	}
-
-	// Key directory already exists: only it is synced.
-	other := filepath.Join(root, "a", "other.key")
-	sync, synced = recordSyncs(t, other, map[string]error{root: errAbove})
-	if _, err := createWith(other, writeAndSync, sync); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{filepath.Join(root, "a")}; !slices.Equal(*synced, want) {
-		t.Fatalf("synced %v, want %v", *synced, want)
-	}
-}
-
-func TestCreateReportsCreatedDirParentSyncFailure(t *testing.T) {
-	t.Parallel()
-	root, err := filepath.EvalSymlinks(t.TempDir())
+	a, _ := m.Box(PurposeLLM)
+	b, _ := other.Box(PurposeLLM)
+	blob, err := a.Seal(plain, aad)
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(root, "a", "test.key")
-	errSync := errors.New("injected parent sync failure")
-	sync, synced := recordSyncs(t, path, map[string]error{root: errSync})
-	key, syncErr := loadOrCreate(path, false, sync)
-	if !errors.Is(syncErr, errSync) || key != nil {
-		t.Fatalf("expected parent sync failure and no key, got key=%v err=%v", key != nil, syncErr)
-	}
-	if want := []string{filepath.Join(root, "a"), root}; !slices.Equal(*synced, want) {
-		t.Fatalf("synced %v, want %v", *synced, want)
-	}
-	published, err := os.ReadFile(path)
-	if err != nil || len(published) != Size {
-		t.Fatalf("published key: len=%d err=%v", len(published), err)
-	}
-	if strings.Contains(syncErr.Error(), string(published)) {
-		t.Fatal("error exposes key material")
-	}
-}
-
-func TestExistingKeySyncsOnlyKeyDirAndRetryReusesKey(t *testing.T) {
-	t.Parallel()
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(root, "a", "b", "test.key")
-	if _, err := createWith(path, writeAndSync, syncDir); err != nil {
-		t.Fatal(err)
-	}
-	published, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDir := filepath.Dir(path)
-	errAncestor := errors.New("inaccessible ancestor")
-	errKeyDir := errors.New("injected key dir sync failure")
-	ancestorsFail := map[string]error{filepath.Join(root, "a"): errAncestor, root: errAncestor}
-
-	// A failing key-dir sync keeps the key unreturned, even in required mode.
-	fail := map[string]error{keyDir: errKeyDir}
-	for k, v := range ancestorsFail {
-		fail[k] = v
-	}
-	sync, synced := recordSyncs(t, path, fail)
-	if key, err := loadOrCreate(path, true, sync); !errors.Is(err, errKeyDir) || key != nil {
-		t.Fatalf("expected key dir failure and no key, got key=%v err=%v", key != nil, err)
-	}
-	if want := []string{keyDir}; !slices.Equal(*synced, want) {
-		t.Fatalf("synced %v, want %v", *synced, want)
-	}
-
-	// Retry with a healthy key dir succeeds with the same bytes; ancestors stay untouched.
-	sync, synced = recordSyncs(t, path, ancestorsFail)
-	key, err := loadOrCreate(path, true, sync)
-	if err != nil || !bytes.Equal(key, published) {
-		t.Fatalf("retry: same=%v err=%v", bytes.Equal(key, published), err)
-	}
-	if want := []string{keyDir}; !slices.Equal(*synced, want) {
-		t.Fatalf("synced %v, want %v", *synced, want)
+	if _, err := b.Open(blob, aad); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("different master key must fail, got %v", err)
 	}
 }

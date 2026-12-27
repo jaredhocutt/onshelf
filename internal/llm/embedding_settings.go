@@ -5,17 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/jduncan-rva/onshelf/internal/secretkey"
 )
-
-// EmbeddingKeyFileName is the AES-256 key file (in the data dir) protecting the
-// stored embedding API key, separate from the chat LLM key.
-const EmbeddingKeyFileName = "embeddings.key"
 
 // embeddingAPIKeyAAD binds the ciphertext to its single storage slot.
 var embeddingAPIKeyAAD = []byte("onshelf:household_embedding_settings:api_key")
@@ -59,11 +54,11 @@ type (
 	EmbeddingStore = ProviderStore
 )
 
-// providerSpec names one provider's storage slot: table, key file, AAD and label.
+// providerSpec names one provider's storage slot: table, key purpose, AAD and label.
 type providerSpec struct {
 	label      string // "embedding" or "reranker", used in errors
 	table      string
-	keyFile    string
+	purpose    secretkey.Purpose
 	aad        []byte
 	decryptErr error
 }
@@ -71,7 +66,7 @@ type providerSpec struct {
 var embeddingSpec = providerSpec{
 	label:      "embedding",
 	table:      "household_embedding_settings",
-	keyFile:    EmbeddingKeyFileName,
+	purpose:    secretkey.PurposeEmbedding,
 	aad:        embeddingAPIKeyAAD,
 	decryptErr: ErrEmbeddingDecrypt,
 }
@@ -84,24 +79,16 @@ type ProviderStore struct {
 	now  func() time.Time
 }
 
-// NewEmbeddingStore loads or creates <dataDir>/embeddings.key. It fails
-// explicitly when an encrypted API key is stored but the key file is missing or corrupt.
-func NewEmbeddingStore(ctx context.Context, conn *sql.DB, dataDir string) (*EmbeddingStore, error) {
-	return newProviderStore(ctx, conn, dataDir, embeddingSpec)
+// NewEmbeddingStore derives the embedding API key encryption key from the master key.
+func NewEmbeddingStore(conn *sql.DB, masterKey *secretkey.MasterKey) (*EmbeddingStore, error) {
+	return newProviderStore(conn, masterKey, embeddingSpec)
 }
 
-func newProviderStore(ctx context.Context, conn *sql.DB, dataDir string, spec providerSpec) (*ProviderStore, error) {
+func newProviderStore(conn *sql.DB, masterKey *secretkey.MasterKey, spec providerSpec) (*ProviderStore, error) {
 	if conn == nil {
 		return nil, fmt.Errorf("%s settings store: nil database", spec.label)
 	}
-	if strings.TrimSpace(dataDir) == "" {
-		return nil, fmt.Errorf("%s settings store: data directory is required", spec.label)
-	}
-	var stored int
-	if err := conn.QueryRowContext(ctx, `SELECT COUNT(1) FROM `+spec.table+` WHERE encrypted_api_key IS NOT NULL`).Scan(&stored); err != nil {
-		return nil, fmt.Errorf("count stored %s api keys: %w", spec.label, err)
-	}
-	box, err := secretkey.Load(filepath.Join(dataDir, spec.keyFile), stored > 0)
+	box, err := masterKey.Box(spec.purpose)
 	if err != nil {
 		return nil, fmt.Errorf("%s settings: %w", spec.label, err)
 	}

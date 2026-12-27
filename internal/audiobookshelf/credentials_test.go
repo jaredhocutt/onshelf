@@ -9,7 +9,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/jduncan-rva/onshelf/internal/auth"
 	"github.com/jduncan-rva/onshelf/internal/db"
+	"github.com/jduncan-rva/onshelf/internal/secretkey"
 )
 
 type credFixture struct {
@@ -46,11 +46,21 @@ func newCredFixture(t *testing.T) *credFixture {
 	if err != nil {
 		t.Fatalf("create bob: %v", err)
 	}
-	store, err := NewCredentialStore(ctx, conn, dir)
+	store, err := NewCredentialStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatalf("new credential store: %v", err)
 	}
 	return &credFixture{dir: dir, conn: conn, store: store, alice: alice, bob: bob}
+}
+
+// testMasterKey returns the fixed master key shared by this package's fixtures.
+func testMasterKey(t *testing.T) *secretkey.MasterKey {
+	t.Helper()
+	m, err := secretkey.NewMasterKey(bytes.Repeat([]byte{1}, secretkey.Size))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
 
 func queryRawCiphertext(t *testing.T, conn *sql.DB, userID string) []byte {
@@ -68,10 +78,8 @@ func TestCredentialStoreCiphertextAndNonce(t *testing.T) {
 	ctx := context.Background()
 	fx := newCredFixture(t)
 
-	keyPath := filepath.Join(fx.dir, KeyFileName)
-	info, err := os.Stat(keyPath)
-	if err != nil || info.Mode().Perm() != 0o600 || info.Size() != 32 {
-		t.Fatalf("unexpected key file: info=%v err=%v", info, err)
+	if keys, err := filepath.Glob(filepath.Join(fx.dir, "*.key")); err != nil || len(keys) != 0 {
+		t.Fatalf("no key files may be created in the data dir: %v, %v", keys, err)
 	}
 
 	allowed := []string{"https://abs.example.test"}
@@ -124,70 +132,27 @@ func TestCredentialStoreStatusPreservedOrResetOnChange(t *testing.T) {
 	}
 }
 
-func TestCredentialStoreKeyReuseMissingAndCorruptKey(t *testing.T) {
+func TestCredentialStoreMasterKeyReopenAndLegacyResave(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	fx := newCredFixture(t)
-	keyPath := filepath.Join(fx.dir, KeyFileName)
-	origKey, err := os.ReadFile(keyPath)
-	if err != nil {
-		t.Fatalf("read key: %v", err)
-	}
 
 	const token = "abs_persisted_across_restart"
 	if _, err := fx.store.Save(ctx, fx.alice.ID, "https://abs.example.test", token, nil); err != nil {
 		t.Fatalf("save: %v", err)
 	}
-
-	// Reopen with same key directory.
-	reopened, err := NewCredentialStore(ctx, fx.conn, fx.dir)
+	reopened, err := NewCredentialStore(fx.conn, testMasterKey(t))
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	creds, err := reopened.load(ctx, fx.alice.ID)
-	if err != nil || creds.Token != token {
+	if creds, err := reopened.load(ctx, fx.alice.ID); err != nil || creds.Token != token {
 		t.Fatalf("reopened load = %+v, err = %v", creds, err)
 	}
 
-	// Missing key file with saved rows fails loudly and does not regenerate key.
-	if err := os.Remove(keyPath); err != nil {
-		t.Fatalf("remove key: %v", err)
-	}
-	if _, err := NewCredentialStore(ctx, fx.conn, fx.dir); err == nil {
-		t.Fatal("expected missing key error when saved rows exist")
-	}
-	if _, statErr := os.Stat(keyPath); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("key file must not be regenerated over saved rows: %v", statErr)
-	}
-
-	// Corrupt key file fails loudly.
-	if err := os.WriteFile(keyPath, []byte("corrupt-15bytes"), 0o600); err != nil {
-		t.Fatalf("write corrupt key: %v", err)
-	}
-	if _, err := NewCredentialStore(ctx, fx.conn, fx.dir); err == nil {
-		t.Fatal("expected corrupt key error")
-	}
-
-	// Restoring original key recovers access.
-	if err := os.WriteFile(keyPath, origKey, 0o600); err != nil {
-		t.Fatalf("restore key: %v", err)
-	}
-	if _, err := NewCredentialStore(ctx, fx.conn, fx.dir); err != nil {
-		t.Fatalf("reopen after key restore: %v", err)
-	}
-}
-
-// TestCredentialStoreDecryptsPreRefactorToken seals a token exactly as the pre-secretkey
-// store did (raw 32-byte key file, AES-256-GCM, nonce||ciphertext, AAD=user_id).
-func TestCredentialStoreDecryptsPreRefactorToken(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	fx := newCredFixture(t)
-	key, err := os.ReadFile(filepath.Join(fx.dir, KeyFileName))
-	if err != nil {
-		t.Fatalf("read key: %v", err)
-	}
-	block, err := aes.NewCipher(key)
+	// A token sealed the legacy way (raw key file, AAD=user_id) must not gate
+	// startup, fails per use with ErrDecrypt, and can be re-saved in place.
+	legacyKey := bytes.Repeat([]byte{0x42}, 32)
+	block, err := aes.NewCipher(legacyKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,33 +164,40 @@ func TestCredentialStoreDecryptsPreRefactorToken(t *testing.T) {
 	if _, err := rand.Read(nonce); err != nil {
 		t.Fatal(err)
 	}
-	const token = "abs_token_saved_before_refactor"
-	blob := gcm.Seal(nonce, nonce, []byte(token), []byte(fx.alice.ID))
+	legacy := gcm.Seal(nonce, nonce, []byte("abs_legacy_token"), []byte(fx.bob.ID))
 	if _, err := fx.conn.ExecContext(ctx, `
 		INSERT INTO audiobookshelf_connections (user_id, server_url, encrypted_token, last_sync_at, last_error, created_at, updated_at)
-		VALUES (?, 'https://abs.example.test', ?, NULL, '', 1, 1)`, fx.alice.ID, blob); err != nil {
+		VALUES (?, 'https://abs.example.test', ?, '2026-01-01T00:00:00Z', '', 1, 1)`, fx.bob.ID, legacy); err != nil {
 		t.Fatalf("insert legacy row: %v", err)
 	}
-	reopened, err := NewCredentialStore(ctx, fx.conn, fx.dir)
+	started, err := NewCredentialStore(fx.conn, testMasterKey(t))
 	if err != nil {
-		t.Fatalf("reopen: %v", err)
+		t.Fatalf("legacy ciphertext must not gate construction: %v", err)
 	}
-	creds, err := reopened.load(ctx, fx.alice.ID)
-	if err != nil || creds.Token != token {
-		t.Fatalf("legacy token load = %+v, err = %v", creds, err)
+	if _, err := started.load(ctx, fx.bob.ID); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("legacy token load: want ErrDecrypt, got %v", err)
 	}
-}
+	if creds, err := started.load(ctx, fx.alice.ID); err != nil || creds.Token != token {
+		t.Fatalf("other user's credentials must stay usable: %+v, %v", creds, err)
+	}
+	st, err := started.Save(ctx, fx.bob.ID, "https://abs.example.test", "abs_legacy_token", nil)
+	if err != nil || !st.Linked || st.LastSyncAt != nil {
+		t.Fatalf("re-save legacy credentials: %+v, %v", st, err)
+	}
+	if creds, err := started.load(ctx, fx.bob.ID); err != nil || creds.Token != "abs_legacy_token" {
+		t.Fatalf("re-saved load = %+v, err = %v", creds, err)
+	}
 
-func TestCredentialStoreIgnoresStrayTempKeyFile(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	fx := newCredFixture(t)
-	stray := filepath.Join(fx.dir, KeyFileName+".tmp-stray")
-	if err := os.WriteFile(stray, []byte("partial"), 0o600); err != nil {
-		t.Fatalf("write stray temp: %v", err)
+	other, err := secretkey.NewMasterKey(bytes.Repeat([]byte{9}, secretkey.Size))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := NewCredentialStore(ctx, fx.conn, fx.dir); err != nil {
-		t.Fatalf("startup with stray temp file: %v", err)
+	foreign, err := NewCredentialStore(fx.conn, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := foreign.load(ctx, fx.alice.ID); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("different master key: want ErrDecrypt, got %v", err)
 	}
 }
 

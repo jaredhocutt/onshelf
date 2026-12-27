@@ -108,7 +108,7 @@ func TestServiceCombinedSyncCancellation(t *testing.T) {
 	svc, err := NewService(Config{
 		DB:             fx.conn,
 		Library:        fx.lib,
-		DataDir:        fx.dir,
+		MasterKey:      testMasterKey(t),
 		AllowedURLsEnv: upstream.URL,
 		HTTPClient:     &http.Client{Transport: cancelLibrariesTransport{base: upstream.Client().Transport}},
 		Now:            fx.now,

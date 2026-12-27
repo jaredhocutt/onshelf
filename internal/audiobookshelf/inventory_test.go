@@ -109,7 +109,7 @@ func TestServiceInventoryReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := NewService(Config{DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: base})
+	svc, err := NewService(Config{DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: base})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +337,7 @@ func TestServiceInventoryRejectsMalformedSnapshots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := NewService(Config{DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: base})
+	svc, err := NewService(Config{DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: base})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -695,7 +695,7 @@ func TestServiceInventoryRefreshesDespiteProgressFailures(t *testing.T) {
 	}
 	var notifies atomic.Int32
 	svc, err := NewService(Config{
-		DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: base, Now: fx.now,
+		DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: base, Now: fx.now,
 		OnWorksSynced: func() { notifies.Add(1) },
 	})
 	if err != nil {
@@ -964,7 +964,7 @@ func TestServiceSyncSnapshotSimultaneousFailures(t *testing.T) {
 				syncTimeout = 80 * time.Millisecond
 			}
 			svc, err := NewService(Config{
-				DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: upstream.URL,
+				DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: upstream.URL,
 				SyncTimeout: syncTimeout, Now: fx.now,
 			})
 			if err != nil {
@@ -1054,7 +1054,7 @@ func TestServicePollUserLogsCombinedFailures(t *testing.T) {
 	t.Cleanup(upstream.Close)
 
 	svc, err := NewService(Config{
-		DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: upstream.URL, Now: fx.now,
+		DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: upstream.URL, Now: fx.now,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1148,7 +1148,7 @@ func TestServiceSyncSnapshotPostProgressContextDone(t *testing.T) {
 			t.Cleanup(upstream.Close)
 
 			svc, err := NewService(Config{
-				DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: upstream.URL, Now: fx.now,
+				DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: upstream.URL, Now: fx.now,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1173,7 +1173,7 @@ func TestServiceSyncSnapshotPostProgressContextDone(t *testing.T) {
 			// deadline persists last_error, cancellation skips last_error.
 			if tc.cancelErr == context.DeadlineExceeded {
 				svcDeadline, err := NewService(Config{
-					DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: upstream.URL,
+					DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: upstream.URL,
 					SyncTimeout: 100 * time.Millisecond, Now: fx.now,
 				})
 				if err != nil {
@@ -1322,7 +1322,7 @@ func TestServiceInventorySeriesIngestionBackfillAndOverrides(t *testing.T) {
 
 	var notifies atomic.Int32
 	svc, err := NewService(Config{
-		DB: fx.conn, Library: fx.lib, DataDir: fx.dir, AllowedURLsEnv: base, Now: fx.now,
+		DB: fx.conn, Library: fx.lib, MasterKey: testMasterKey(t), AllowedURLsEnv: base, Now: fx.now,
 		OnWorksSynced: func() { notifies.Add(1) },
 	})
 	if err != nil {
