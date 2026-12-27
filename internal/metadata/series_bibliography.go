@@ -20,33 +20,35 @@ const (
 	maxSeriesProposals = 20
 )
 
-func (e *Enricher) processSeries() {
-	pending, err := listPending(e, e.store.ListPendingSeriesEnrichment)
+func (e *Enricher) processSeries() { e.processSeriesContext(e.ctx) }
+
+func (e *Enricher) processSeriesContext(ctx context.Context) {
+	pending, err := listPending(ctx, e.store.ListPendingSeriesEnrichment)
 	if err != nil {
-		if e.ctx.Err() == nil {
+		if ctx.Err() == nil {
 			log.Printf("enricher: list pending series failed: %v", err)
 		}
 		return
 	}
 	for _, p := range pending {
-		if e.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
-		e.enrichSeries(p)
+		e.enrichSeries(ctx, p)
 	}
 }
 
-func (e *Enricher) enrichSeries(p library.PendingSeries) {
-	ctx, cancel := context.WithTimeout(e.ctx, seriesTimeout)
-	volumes, err := e.resolver.resolveSeries(ctx, p, e.SeriesSettings)
-	if ctx.Err() != nil {
-		err = ctx.Err()
+func (e *Enricher) enrichSeries(ctx context.Context, p library.PendingSeries) {
+	networkCtx, cancel := context.WithTimeout(ctx, seriesTimeout)
+	volumes, err := e.resolver.resolveSeries(networkCtx, p, e.SeriesSettings)
+	if networkCtx.Err() != nil {
+		err = networkCtx.Err()
 	}
 	cancel()
 
-	dbCtx, dbCancel := context.WithTimeout(e.ctx, persistTimeout)
+	dbCtx, dbCancel := context.WithTimeout(ctx, persistTimeout)
 	defer dbCancel()
-	if _, err := e.store.ApplySeriesEnrichment(dbCtx, p, volumes, err); err != nil && e.ctx.Err() == nil {
+	if _, err := e.store.ApplySeriesEnrichment(dbCtx, p, volumes, err); err != nil && ctx.Err() == nil {
 		log.Printf("enricher: apply series failed for %s: %v", p.ID, err)
 	}
 }
