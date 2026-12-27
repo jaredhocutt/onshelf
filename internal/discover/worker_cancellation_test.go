@@ -208,3 +208,163 @@ func TestWorkerLLMTimeoutKeepsCandidates(t *testing.T) {
 		t.Fatalf("bob: want ready with fresh candidate, got %+v", bob)
 	}
 }
+
+func TestWorkerRunOnceWithoutStart(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	env := newTestEnv(t)
+	env.seedDueCachedUsers(t)
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeLLMJSON(w, `{"suggestions":[{"title":"Fresh Pick","author":"Fresh Author","reason":"r"}]}`)
+	}))
+	t.Cleanup(llmSrv.Close)
+	olSrv := mockOLServer(t, map[string][]map[string]any{
+		"Fresh Pick Fresh Author": {{"key": "/works/OLFRESHW", "title": "Fresh Pick", "author_name": []string{"Fresh Author"}}},
+	})
+	if _, err := env.settings.Save(ctx, llm.Update{Enabled: true, BaseURL: llmSrv.URL + "/v1", ModelID: "m"}); err != nil {
+		t.Fatal(err)
+	}
+
+	worker := NewWorker(env.lib, env.settings, metadata.NewResolver(metadata.Config{OpenLibraryBase: olSrv.URL, HTTPClient: &http.Client{}}))
+	worker.RunOnce(ctx)
+
+	for _, userID := range []string{env.aliceID, env.bobID} {
+		rail, err := env.lib.GetDiscoverRail(ctx, userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rail.Status != library.DiscoverStatusReady || len(rail.Candidates) != 1 || rail.Candidates[0].Title != "Fresh Pick" {
+			t.Fatalf("user %s: want ready with Fresh Pick, got %+v", userID, rail)
+		}
+	}
+}
+
+func TestWorkerRunOnceCancelsMidFlight(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"llm", "openlibrary"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			env := newTestEnv(t)
+			env.seedDueCachedUsers(t)
+			before := map[string]string{
+				env.aliceID: env.discoverSnapshot(t, env.aliceID),
+				env.bobID:   env.discoverSnapshot(t, env.bobID),
+			}
+
+			entered := make(chan struct{}, 4)
+			release := make(chan struct{})
+			var llmCalls, olCalls atomic.Int32
+			llmHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeLLMJSON(w, `{"suggestions":[{"title":"Fresh Pick","author":"Fresh Author","reason":"r"}]}`)
+			})
+			olHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"docs": []map[string]any{
+					{"key": "/works/OLFRESHW", "title": "Fresh Pick", "author_name": []string{"Fresh Author"}},
+				}})
+			})
+			if stage == "llm" {
+				llmHandler = blockingHandler(entered, release)
+			} else {
+				olHandler = blockingHandler(entered, release)
+			}
+			llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				llmCalls.Add(1)
+				llmHandler(w, r)
+			}))
+			olSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				olCalls.Add(1)
+				olHandler(w, r)
+			}))
+			t.Cleanup(llmSrv.Close)
+			t.Cleanup(olSrv.Close)
+			t.Cleanup(func() { close(release) })
+
+			if _, err := env.settings.Save(ctx, llm.Update{Enabled: true, BaseURL: llmSrv.URL + "/v1", ModelID: "m"}); err != nil {
+				t.Fatal(err)
+			}
+			worker := NewWorker(env.lib, env.settings, metadata.NewResolver(metadata.Config{OpenLibraryBase: olSrv.URL, HTTPClient: &http.Client{}}))
+			runCtx, cancel := context.WithCancel(ctx)
+			t.Cleanup(cancel)
+
+			done := make(chan struct{})
+			go func() {
+				worker.RunOnce(runCtx)
+				close(done)
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(cancellationWait):
+				t.Fatalf("timed out waiting for in-flight %s request", stage)
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(cancellationWait):
+				t.Fatalf("RunOnce did not return while %s request was in flight", stage)
+			}
+
+			wantLLM, wantOL := int32(1), int32(0)
+			if stage == "openlibrary" {
+				wantOL = 1
+			}
+			if llmCalls.Load() != wantLLM || olCalls.Load() != wantOL {
+				t.Fatalf("calls llm=%d ol=%d, want llm=%d ol=%d", llmCalls.Load(), olCalls.Load(), wantLLM, wantOL)
+			}
+			if worker.ctx.Err() != nil {
+				t.Fatalf("caller cancel mutated worker.ctx: %v", worker.ctx.Err())
+			}
+			for userID, want := range before {
+				if got := env.discoverSnapshot(t, userID); got != want {
+					t.Fatalf("discover state for %s changed on RunOnce cancel:\n got  %s\n want %s", userID, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkerRunOncePreCanceled(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	env := newTestEnv(t)
+	env.seedDueCachedUsers(t)
+	before := map[string]string{
+		env.aliceID: env.discoverSnapshot(t, env.aliceID),
+		env.bobID:   env.discoverSnapshot(t, env.bobID),
+	}
+
+	var llmCalls, olCalls atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llmCalls.Add(1)
+		writeLLMJSON(w, `{"suggestions":[{"title":"Fresh Pick","author":"Fresh Author","reason":"r"}]}`)
+	}))
+	olSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		olCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"docs": []map[string]any{
+			{"key": "/works/OLFRESHW", "title": "Fresh Pick", "author_name": []string{"Fresh Author"}},
+		}})
+	}))
+	t.Cleanup(llmSrv.Close)
+	t.Cleanup(olSrv.Close)
+	if _, err := env.settings.Save(ctx, llm.Update{Enabled: true, BaseURL: llmSrv.URL + "/v1", ModelID: "m"}); err != nil {
+		t.Fatal(err)
+	}
+
+	worker := NewWorker(env.lib, env.settings, metadata.NewResolver(metadata.Config{OpenLibraryBase: olSrv.URL, HTTPClient: &http.Client{}}))
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	worker.RunOnce(canceledCtx)
+
+	if llmCalls.Load() != 0 || olCalls.Load() != 0 {
+		t.Fatalf("calls llm=%d ol=%d, want 0 0", llmCalls.Load(), olCalls.Load())
+	}
+	for userID, want := range before {
+		if got := env.discoverSnapshot(t, userID); got != want {
+			t.Fatalf("discover state for %s changed on pre-canceled RunOnce:\n got  %s\n want %s", userID, got, want)
+		}
+	}
+}

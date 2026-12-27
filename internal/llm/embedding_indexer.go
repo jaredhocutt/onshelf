@@ -79,9 +79,14 @@ func (x *EmbeddingIndexer) loop() {
 // batch fails, the pass cap is reached, or the worker stops. It does nothing
 // while embeddings are disabled or unconfigured.
 func (x *EmbeddingIndexer) ProcessPending() {
-	cfg, err := x.settings.Config(x.ctx)
+	x.RunOnce(x.ctx)
+}
+
+// RunOnce embeds due works synchronously until drained, canceled, or a batch fails.
+func (x *EmbeddingIndexer) RunOnce(ctx context.Context) {
+	cfg, err := x.settings.Config(ctx)
 	if err != nil {
-		if x.ctx.Err() == nil {
+		if ctx.Err() == nil {
 			log.Printf("embedding indexer: load settings: %v", err)
 		}
 		return
@@ -91,45 +96,51 @@ func (x *EmbeddingIndexer) ProcessPending() {
 	}
 	client := NewEmbeddingClient(cfg)
 	spaceID := client.SpaceID()
-	for pass := 0; pass < embeddingPasses && x.ctx.Err() == nil; pass++ {
-		jobs, err := x.lib.ListWorkEmbeddingJobs(x.ctx, spaceID, embeddingBatch)
+	for pass := 0; pass < embeddingPasses && ctx.Err() == nil; pass++ {
+		jobs, err := x.lib.ListWorkEmbeddingJobs(ctx, spaceID, embeddingBatch)
 		if err != nil {
-			if x.ctx.Err() == nil {
+			if ctx.Err() == nil {
 				log.Printf("embedding indexer: list pending: %v", err)
 			}
 			return
 		}
-		if len(jobs) == 0 || !x.embedBatch(client, jobs) {
+		if len(jobs) == 0 || !x.embedBatch(ctx, client, jobs) {
 			return
 		}
 	}
 }
 
 // embedBatch embeds and records one batch, reporting whether draining should continue.
-func (x *EmbeddingIndexer) embedBatch(client *EmbeddingClient, jobs []library.EmbeddingJob) bool {
+func (x *EmbeddingIndexer) embedBatch(ctx context.Context, client *EmbeddingClient, jobs []library.EmbeddingJob) bool {
 	texts := make([]string, len(jobs))
 	for i, j := range jobs {
 		texts[i] = j.Text
 	}
-	vecs, err := client.Embed(x.ctx, texts)
-	if x.ctx.Err() != nil {
+	vecs, err := client.Embed(ctx, texts)
+	if ctx.Err() != nil {
 		return false // shutdown is never recorded as a failure
 	}
-	ctx, cancel := context.WithTimeout(x.ctx, embeddingDBTime)
+	dbCtx, cancel := context.WithTimeout(ctx, embeddingDBTime)
 	defer cancel()
 	if err != nil {
 		msg := "embedding request failed"
 		if e, ok := errors.AsType[*Error](err); ok {
 			msg = e.Message
 		}
-		if ferr := x.lib.FailWorkEmbeddings(ctx, client.SpaceID(), jobs, msg); ferr != nil {
-			log.Printf("embedding indexer: record failure: %v", ferr)
+		if ferr := x.lib.FailWorkEmbeddings(dbCtx, client.SpaceID(), jobs, msg); ferr != nil {
+			if ctx.Err() == nil {
+				log.Printf("embedding indexer: record failure: %v", ferr)
+			}
 		}
-		log.Printf("embedding indexer: %d works failed: %s", len(jobs), msg)
+		if ctx.Err() == nil {
+			log.Printf("embedding indexer: %d works failed: %s", len(jobs), msg)
+		}
 		return false
 	}
-	if err := x.lib.SaveWorkEmbeddings(ctx, client.SpaceID(), jobs, vecs); err != nil {
-		log.Printf("embedding indexer: save: %v", err)
+	if err := x.lib.SaveWorkEmbeddings(dbCtx, client.SpaceID(), jobs, vecs); err != nil {
+		if ctx.Err() == nil {
+			log.Printf("embedding indexer: save: %v", err)
+		}
 		return false
 	}
 	return true

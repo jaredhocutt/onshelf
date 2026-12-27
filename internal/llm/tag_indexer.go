@@ -18,55 +18,57 @@ Do not repeat the title, author name, series name, or broad genres already liste
 // processTagIndexing drains pending catalog tag indexing jobs in bounded batches.
 // When an LLM provider is enabled, unindexed unlocked works auto-backfill once
 // explicit pending jobs are drained; due failed jobs retry automatically.
-func (e *Extractor) processTagIndexing() {
-	for pass := 0; pass < extractionPasses && e.ctx.Err() == nil; pass++ {
-		client, failure, err := e.client()
+func (e *Extractor) processTagIndexing(ctx context.Context) {
+	for pass := 0; pass < extractionPasses && ctx.Err() == nil; pass++ {
+		client, failure, err := e.client(ctx)
 		if err != nil {
-			log.Printf("tag indexer: load llm settings: %v", err)
+			if ctx.Err() == nil {
+				log.Printf("tag indexer: load llm settings: %v", err)
+			}
 			return
 		}
-		jobs, err := e.lib.ListPendingWorkTagIndexing(e.ctx, extractionBatch, client != nil)
+		jobs, err := e.lib.ListPendingWorkTagIndexing(ctx, extractionBatch, client != nil)
 		if err != nil {
-			if e.ctx.Err() == nil {
+			if ctx.Err() == nil {
 				log.Printf("tag indexer: list pending: %v", err)
 			}
 			return
 		}
-		if len(jobs) == 0 || !e.processTagBatch(client, failure, jobs) {
+		if len(jobs) == 0 || !e.processTagBatch(ctx, client, failure, jobs) {
 			return
 		}
 	}
 }
 
-func (e *Extractor) processTagBatch(client *Client, failure string, jobs []library.WorkIndexJob) bool {
+func (e *Extractor) processTagBatch(ctx context.Context, client *Client, failure string, jobs []library.WorkIndexJob) bool {
 	for _, job := range jobs {
-		if e.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return false
 		}
 		if client == nil {
-			e.recordTagIndex(job, nil, failure)
+			e.recordTagIndex(ctx, job, nil, failure)
 			continue
 		}
-		tags, msg := indexTags(e.ctx, client, job)
-		e.recordTagIndex(job, tags, msg)
+		tags, msg := indexTags(ctx, client, job)
+		e.recordTagIndex(ctx, job, tags, msg)
 	}
 	return true
 }
 
-func (e *Extractor) recordTagIndex(job library.WorkIndexJob, tags []string, failure string) {
-	if e.ctx.Err() != nil {
+func (e *Extractor) recordTagIndex(ctx context.Context, job library.WorkIndexJob, tags []string, failure string) {
+	if ctx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(e.ctx, extractionDBTime)
+	dbCtx, cancel := context.WithTimeout(ctx, extractionDBTime)
 	defer cancel()
 	var err error
 	committed := false
 	if failure != "" {
-		err = e.lib.FailWorkIndexTags(ctx, job, failure)
+		err = e.lib.FailWorkIndexTags(dbCtx, job, failure)
 	} else {
-		committed, err = e.lib.ApplyWorkIndexTags(ctx, job, tags)
+		committed, err = e.lib.ApplyWorkIndexTags(dbCtx, job, tags)
 	}
-	if err != nil && e.ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil {
 		log.Printf("tag indexer: record %s: %v", job.WorkID, err)
 	}
 	if committed && e.OnTagsIndexed != nil {
