@@ -1,9 +1,48 @@
 package api
 
 import (
+	"crypto/tls"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
+
+func TestHSTS(t *testing.T) {
+	t.Parallel()
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	for _, tc := range []struct {
+		name         string
+		cookieSecure bool
+		tls          bool
+		forwarded    string
+		want         bool
+	}{
+		{"direct TLS", false, true, "", true},
+		{"forwarded https with CookieSecure", true, false, "https", true},
+		{"plain HTTP", true, false, "", false},
+		{"forwarded https without CookieSecure", false, false, "https", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest("GET", "/", nil)
+			if tc.tls {
+				req.TLS = &tls.ConnectionState{}
+			}
+			if tc.forwarded != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.forwarded)
+			}
+			rec := httptest.NewRecorder()
+			withSecurityHeaders(ok, tc.cookieSecure).ServeHTTP(rec, req)
+			got := rec.Header().Get("Strict-Transport-Security")
+			if tc.want && got != "max-age=31536000" {
+				t.Errorf("Strict-Transport-Security = %q, want max-age=31536000", got)
+			}
+			if !tc.want && got != "" {
+				t.Errorf("Strict-Transport-Security = %q, want absent", got)
+			}
+		})
+	}
+}
 
 func TestSecurityHeaders(t *testing.T) {
 	t.Parallel()
