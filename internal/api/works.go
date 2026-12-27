@@ -67,11 +67,7 @@ func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
 func (s *Server) lookupCandidates(ctx context.Context, parsed library.LookupInput) ([]library.CandidateBook, error) {
 	switch parsed.Kind {
 	case library.LookupKindISBN:
-		isbn := parsed.ISBN13
-		if isbn == "" {
-			isbn = parsed.ISBN10
-		}
-		cand, err := s.cfg.Resolver.LookupISBN(ctx, isbn)
+		cand, err := s.cfg.Resolver.LookupISBN(ctx, parsed.ISBN13)
 		if err != nil || cand == nil {
 			return nil, err
 		}
@@ -79,11 +75,7 @@ func (s *Server) lookupCandidates(ctx context.Context, parsed library.LookupInpu
 	case library.LookupKindASIN, library.LookupKindKindleLink:
 		return s.lookupASIN(ctx, parsed.ASIN, parsed.Text)
 	default:
-		q := parsed.Text
-		if q == "" {
-			q = parsed.Raw
-		}
-		return s.cfg.Resolver.Search(ctx, q)
+		return s.cfg.Resolver.Search(ctx, parsed.Text)
 	}
 }
 
