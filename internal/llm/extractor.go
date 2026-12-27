@@ -86,49 +86,58 @@ func (e *Extractor) loop() {
 	}
 }
 
-// ProcessPending drains pending impression-extraction and catalog tag-indexing
-// jobs in bounded batches until none remain, the pass cap is reached, or the worker stops.
-func (e *Extractor) ProcessPending() {
-	for pass := 0; pass < extractionPasses && e.ctx.Err() == nil; pass++ {
-		jobs, err := e.lib.ListPendingExtractions(e.ctx, extractionBatch)
+// ProcessPending runs RunOnce under the worker's own lifetime context.
+func (e *Extractor) ProcessPending() { e.RunOnce(e.ctx) }
+
+// RunOnce drains pending impression-extraction and catalog tag-indexing jobs in
+// bounded batches until none remain, the pass cap is reached, or ctx is done.
+// It works without Start; cancellation aborts promptly without recording failures.
+func (e *Extractor) RunOnce(ctx context.Context) {
+	for pass := 0; pass < extractionPasses && ctx.Err() == nil; pass++ {
+		jobs, err := e.lib.ListPendingExtractions(ctx, extractionBatch)
 		if err != nil {
-			if e.ctx.Err() == nil {
+			if ctx.Err() == nil {
 				log.Printf("impression extractor: list pending: %v", err)
 			}
 			break
 		}
-		if len(jobs) == 0 || !e.processBatch(jobs) {
+		if len(jobs) == 0 || !e.processBatch(ctx, jobs) {
 			break
 		}
 	}
-	e.processTagIndexing()
+	if ctx.Err() != nil {
+		return
+	}
+	e.processTagIndexing(ctx)
 }
 
 // processBatch handles one batch and reports whether draining should continue.
-func (e *Extractor) processBatch(jobs []library.ExtractionJob) bool {
-	client, failure, err := e.client()
+func (e *Extractor) processBatch(ctx context.Context, jobs []library.ExtractionJob) bool {
+	client, failure, err := e.client(ctx)
 	if err != nil {
-		log.Printf("impression extractor: load llm settings: %v", err)
+		if ctx.Err() == nil {
+			log.Printf("impression extractor: load llm settings: %v", err)
+		}
 		return false
 	}
 	for _, job := range jobs {
-		if e.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return false
 		}
 		if client == nil {
-			e.record(job, nil, failure)
+			e.record(ctx, job, nil, failure)
 			continue
 		}
-		imp, msg := extract(e.ctx, client, job)
-		e.record(job, imp, msg)
+		imp, msg := extract(ctx, client, job)
+		e.record(ctx, job, imp, msg)
 	}
 	return true
 }
 
 // client returns a client for the saved settings, or the redacted failure to
 // record on every job when extraction cannot run.
-func (e *Extractor) client() (*Client, string, error) {
-	cfg, err := e.settings.Config(e.ctx)
+func (e *Extractor) client(ctx context.Context) (*Client, string, error) {
+	cfg, err := e.settings.Config(ctx)
 	switch {
 	case errors.Is(err, ErrDecrypt):
 		return nil, err.Error(), nil
@@ -140,20 +149,20 @@ func (e *Extractor) client() (*Client, string, error) {
 	return NewClient(cfg), "", nil
 }
 
-// record persists an outcome even after a slow LLM call, but never records shutdown as a failure.
-func (e *Extractor) record(job library.ExtractionJob, imp *library.Impression, failure string) {
-	if e.ctx.Err() != nil {
+// record persists an outcome even after a slow LLM call, but never records cancellation as a failure.
+func (e *Extractor) record(ctx context.Context, job library.ExtractionJob, imp *library.Impression, failure string) {
+	if ctx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(e.ctx, extractionDBTime)
+	dbCtx, cancel := context.WithTimeout(ctx, extractionDBTime)
 	defer cancel()
 	var err error
 	if failure != "" {
-		err = e.lib.FailExtraction(ctx, job, failure)
+		err = e.lib.FailExtraction(dbCtx, job, failure)
 	} else {
-		err = e.lib.ApplyExtraction(ctx, job, imp)
+		err = e.lib.ApplyExtraction(dbCtx, job, imp)
 	}
-	if err != nil && e.ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil {
 		log.Printf("impression extractor: record %s/%s: %v", job.UserID, job.WorkID, err)
 	}
 }
