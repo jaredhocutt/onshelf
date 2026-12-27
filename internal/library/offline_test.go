@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -466,5 +467,38 @@ func TestOfflineWarningSnapshotAcrossOverrideCommit(t *testing.T) {
 	}
 	if got := after[0].ContentWarnings; len(got) != 1 || got[0].WarningID != warningID || got[0].Origin != ContentWarningOriginLocal {
 		t.Fatalf("new snapshot should show only the local override, got %+v", got)
+	}
+}
+
+type failingOfflineOWLookup struct{ err error }
+
+func (l failingOfflineOWLookup) LookupBook(context.Context, OpenWarningsQuery) (*OpenWarningsResult, error) {
+	return nil, l.err
+}
+
+func (l failingOfflineOWLookup) LookupBooksBatch(context.Context, []OpenWarningsQuery) ([]*OpenWarningsResult, error) {
+	return nil, l.err
+}
+
+func TestOfflineWorksOpenWarningsLookupErrorPropagates(t *testing.T) {
+	t.Parallel()
+	s, alice, _ := audiobookFixture(t)
+	ctx := t.Context()
+	w, err := s.CreateWork(ctx, alice, CreateWorkInput{Title: "Local Warned", Owned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddContentWarning(ctx, alice, w.ID, ContentWarningInput{Label: "Local Gore", Severity: "minor"}); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := errors.New("openwarnings unavailable")
+	s.SetOpenWarningsLookup(failingOfflineOWLookup{err: sentinel})
+
+	works, err := s.OfflineWorks(ctx, alice)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected wrapped sentinel, got err=%v", err)
+	}
+	if works != nil {
+		t.Fatalf("expected nil works on lookup failure, got %+v", works)
 	}
 }

@@ -552,3 +552,39 @@ func TestOpenWarningsContributionConfirmationsVisibilityAndEligibilityFlag(t *te
 		t.Fatalf("ValidateOpenWarningsContribution for invisible work: got %v, want ErrNotFound", err)
 	}
 }
+
+func TestOpenWarningsContributionLookupErrorPropagates(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	conn, err := db.Open(filepath.Join(dir, "onshelf.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	ctx := context.Background()
+	alice, err := auth.NewStore(conn).CreateUser(ctx, "alice@example.test", "Alice", "password123", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := library.NewStore(conn, filepath.Join(dir, "covers"))
+	w, err := store.CreateWork(ctx, alice.ID, library.CreateWorkInput{Title: "Contribution Lookup Fail", Authors: []string{"Jane Doe"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localID := seedRawWarning(t, conn, w.ID, "", "Local Gore", "Violence", "minor", "", "manual", "")
+	sentinel := errors.New("openwarnings unavailable")
+	store.SetOpenWarningsLookup(failingOWLookup{err: sentinel})
+
+	draft, err := store.PrepareOpenWarningsContribution(ctx, alice.ID, w.ID)
+	if !errors.Is(err, sentinel) || draft != nil {
+		t.Fatalf("prepare: draft=%+v err=%v", draft, err)
+	}
+	validated, err := store.ValidateOpenWarningsContribution(ctx, alice.ID, w.ID, library.OpenWarningsContributionInput{
+		CC0Confirmed:        true,
+		OriginalObservation: true,
+		Warnings:            []library.OpenWarningsContributionWarningInput{{LocalID: localID, Severity: "minor"}},
+	})
+	if !errors.Is(err, sentinel) || validated != nil {
+		t.Fatalf("validate: result=%+v err=%v", validated, err)
+	}
+}
