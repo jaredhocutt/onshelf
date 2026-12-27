@@ -138,3 +138,78 @@ func TestExtractorRecordsRedactedFailures(t *testing.T) {
 		t.Fatalf("disabled %+v", e)
 	}
 }
+
+// seedCancelFixture creates one work with a reflection (pending impression and
+// tag jobs) and an LLM whose first call cancels the returned caller context.
+func seedCancelFixture(t *testing.T) (*library.Store, *Extractor, context.Context, string, string, *[]recorded) {
+	t.Helper()
+	bg := context.Background()
+	settings, conn, dir := newTestStore(t)
+	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
+	user, err := auth.NewStore(conn).SetupAdmin(bg, "r@example.test", "R", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	t.Cleanup(cancel)
+	srv, calls := mockLLM(t, func(_ int, _ map[string]any, w http.ResponseWriter) {
+		cancel()
+		reply(w, `{"tags":["a tag"]}`)
+	})
+	if _, err := settings.Save(bg, Update{Enabled: true, BaseURL: srv.URL + "/v1", ModelID: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := lib.CreateWork(bg, user.ID, library.CreateWorkInput{Title: "T"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lib, NewExtractor(lib, settings), ctx, user.ID, w.ID, calls
+}
+
+func TestExtractorRunOnceCancelAbortsExtraction(t *testing.T) {
+	t.Parallel()
+	lib, x, ctx, userID, workID, calls := seedCancelFixture(t)
+	reflection := "loved it"
+	if _, err := lib.UpsertUserState(context.Background(), userID, workID, library.UserStateInput{Reflection: &reflection}); err != nil {
+		t.Fatal(err)
+	}
+	x.RunOnce(ctx) // Start() never called
+	if len(*calls) != 1 {
+		t.Fatalf("llm calls = %d, want 1 (tag phase skipped after cancel)", len(*calls))
+	}
+	d, err := lib.GetWork(context.Background(), userID, workID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := d.UserBook.ImpressionExtraction; st == nil || st.Status != library.ExtractionPending {
+		t.Fatalf("extraction %+v, want still pending", st)
+	}
+	if d.IndexTagsStatus != "pending" {
+		t.Fatalf("index tags status %q, want pending", d.IndexTagsStatus)
+	}
+}
+
+func TestExtractorRunOnceCancelAbortsTagIndexing(t *testing.T) {
+	t.Parallel()
+	lib, x, ctx, userID, workID, calls := seedCancelFixture(t)
+	x.RunOnce(ctx)
+	if len(*calls) != 1 {
+		t.Fatalf("llm calls = %d, want 1", len(*calls))
+	}
+	d, err := lib.GetWork(context.Background(), userID, workID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.IndexTagsStatus != "pending" {
+		t.Fatalf("index tags status %q, want pending (no failure/commit recorded)", d.IndexTagsStatus)
+	}
+	// Without cancellation the same extractor drains the job.
+	x.RunOnce(context.Background())
+	d, err = lib.GetWork(context.Background(), userID, workID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.IndexTagsStatus == "pending" {
+		t.Fatalf("index tags still pending after uncanceled RunOnce")
+	}
+}
