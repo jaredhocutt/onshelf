@@ -186,26 +186,21 @@ func loadExportSeries(ctx context.Context, tx *sql.Tx, userID string, byID map[s
 func loadExportEditions(ctx context.Context, tx *sql.Tx, userID string, byID map[string]*WorkDetail) error {
 	return eachTxRow(ctx, tx, `
 		SELECT id, work_id, isbn10, isbn13, asin, format, title, publisher, published_year, page_count, duration_seconds, language,
-		       ROW_NUMBER() OVER (PARTITION BY work_id ORDER BY
-		           (CASE WHEN isbn13 != '' THEN 0 WHEN isbn10 != '' THEN 1 ELSE 2 END),
-		           (CASE WHEN page_count IS NOT NULL THEN 0 ELSE 1 END), created_at ASC, id ASC) AS rn
+		       `+primaryEditionISBNSQL+`, `+primaryEditionRankSQL+` AS rn
 		FROM editions
 		WHERE work_id IN (`+visibleWorkIDs+`)
 		ORDER BY work_id, created_at ASC
 	`, visibleArgs(userID), func(rows *sql.Rows) error {
 		var ed Edition
+		var isbn string
 		var rn int
-		if err := rows.Scan(&ed.ID, &ed.WorkID, &ed.ISBN10, &ed.ISBN13, &ed.ASIN, &ed.Format, &ed.Title, &ed.Publisher, &ed.PublishedYear, &ed.PageCount, &ed.DurationSeconds, &ed.Language, &rn); err != nil {
+		if err := rows.Scan(&ed.ID, &ed.WorkID, &ed.ISBN10, &ed.ISBN13, &ed.ASIN, &ed.Format, &ed.Title, &ed.Publisher, &ed.PublishedYear, &ed.PageCount, &ed.DurationSeconds, &ed.Language, &isbn, &rn); err != nil {
 			return err
 		}
 		d := byID[ed.WorkID]
 		d.Editions = append(d.Editions, ed)
 		if rn == 1 {
-			if ed.ISBN13 != "" {
-				d.PrimaryISBN = ed.ISBN13
-			} else {
-				d.PrimaryISBN = ed.ISBN10
-			}
+			d.PrimaryISBN = isbn
 		}
 		return nil
 	})

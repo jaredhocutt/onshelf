@@ -511,3 +511,58 @@ func TestExportWorksIncludesKindleCopies(t *testing.T) {
 		t.Fatalf("exported JSON = %s", raw)
 	}
 }
+
+func TestPrimaryISBNAgreesAcrossGetWorkSearchAndExport(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, s, conn, alice, _ := openExportTestDB(t)
+
+	multi, err := s.CreateWork(ctx, alice, CreateWorkInput{Title: "Primary Multi", ISBN: "9780441172719", Owned: true})
+	if err != nil {
+		t.Fatalf("create multi: %v", err)
+	}
+	// Older ISBN-10-only edition must lose to the ISBN-13 edition by rank.
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO editions (id, work_id, isbn10, isbn13, asin, format, title, publisher, published_year, page_count, duration_seconds, language, created_at)
+		VALUES ('ed-isbn10', ?, '0553573403', '', '', 'paperback', '', '', 1990, 300, 0, 'en', 1)`, multi.ID); err != nil {
+		t.Fatalf("insert isbn10 edition: %v", err)
+	}
+	noISBN, err := s.CreateWork(ctx, alice, CreateWorkInput{Title: "Primary None", Owned: true})
+	if err != nil {
+		t.Fatalf("create no-isbn: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+		INSERT INTO editions (id, work_id, isbn10, isbn13, asin, format, title, publisher, published_year, page_count, duration_seconds, language, created_at)
+		VALUES ('ed-asin', ?, '', '', 'B000NOISBN', 'audiobook', '', '', 2000, NULL, 3600, 'en', 1)`, noISBN.ID); err != nil {
+		t.Fatalf("insert asin edition: %v", err)
+	}
+
+	exported, err := s.ExportWorks(ctx, alice)
+	if err != nil {
+		t.Fatalf("ExportWorks: %v", err)
+	}
+	search, err := s.SearchWorks(ctx, alice, ListFilter{}, SearchProviders{})
+	if err != nil {
+		t.Fatalf("SearchWorks: %v", err)
+	}
+	wantISBN := map[string]string{multi.ID: "9780441172719", noISBN.ID: ""}
+	for id, want := range wantISBN {
+		detail, err := s.GetWork(ctx, alice, id)
+		if err != nil {
+			t.Fatalf("GetWork(%s): %v", id, err)
+		}
+		if detail.PrimaryISBN != want {
+			t.Fatalf("GetWork(%s).PrimaryISBN = %q, want %q", id, detail.PrimaryISBN, want)
+		}
+		for _, w := range search.Works {
+			if w.ID == id && w.PrimaryISBN != want {
+				t.Fatalf("SearchWorks(%s).PrimaryISBN = %q, want %q", id, w.PrimaryISBN, want)
+			}
+		}
+		for _, w := range exported {
+			if w.ID == id && w.PrimaryISBN != want {
+				t.Fatalf("ExportWorks(%s).PrimaryISBN = %q, want %q", id, w.PrimaryISBN, want)
+			}
+		}
+	}
+}

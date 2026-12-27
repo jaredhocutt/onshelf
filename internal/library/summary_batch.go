@@ -90,6 +90,17 @@ func (s *Store) hydrateCatalogBatch(ctx context.Context, ids []string, byID map[
 	return s.hydrateGenresAndEditions(ctx, in, args, byID)
 }
 
+// primaryEditionRankSQL is the single primary-edition rule, shared by summaries
+// and export: per work, ISBN-13 editions first, then ISBN-10, then editions with
+// a page count, then created_at and id. Row 1 is the primary edition. Use it
+// with PARTITION BY work_id over editions only.
+const primaryEditionRankSQL = `ROW_NUMBER() OVER (PARTITION BY work_id ORDER BY
+	(CASE WHEN isbn13 != '' THEN 0 WHEN isbn10 != '' THEN 1 ELSE 2 END),
+	(CASE WHEN page_count IS NOT NULL THEN 0 ELSE 1 END), created_at ASC, id ASC)`
+
+// primaryEditionISBNSQL is the ISBN a primary edition exposes: ISBN-13, else ISBN-10, else empty.
+const primaryEditionISBNSQL = `COALESCE(NULLIF(isbn13, ''), isbn10, '')`
+
 // hydrateGenresAndEditions fills genres, canonical lengths and the primary edition's ISBN.
 func (s *Store) hydrateGenresAndEditions(ctx context.Context, in string, args []any, byID map[string]*WorkSummary) error {
 	err := s.eachRow(ctx, `SELECT w.id, w.genres_json, w.index_tags_json, `+canonicalPagesSQL+`, `+canonicalDurationSQL+`
@@ -109,10 +120,7 @@ func (s *Store) hydrateGenresAndEditions(ctx context.Context, in string, args []
 	}
 	return s.eachRow(ctx, `
 		SELECT work_id, isbn FROM (
-			SELECT work_id, COALESCE(NULLIF(isbn13, ''), isbn10, '') AS isbn,
-			       ROW_NUMBER() OVER (PARTITION BY work_id ORDER BY
-			           (CASE WHEN isbn13 != '' THEN 0 WHEN isbn10 != '' THEN 1 ELSE 2 END),
-			           (CASE WHEN page_count IS NOT NULL THEN 0 ELSE 1 END), created_at ASC, id ASC) AS rn
+			SELECT work_id, `+primaryEditionISBNSQL+` AS isbn, `+primaryEditionRankSQL+` AS rn
 			FROM editions WHERE work_id IN (`+in+`)
 		) WHERE rn = 1
 	`, args, func(rows *sql.Rows) error {
