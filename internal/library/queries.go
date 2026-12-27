@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/jduncan-rva/onshelf/internal/db"
 )
 
 func (s *Store) loadEditions(ctx context.Context, workID string) ([]Edition, error) {
@@ -582,6 +584,11 @@ func (s *Store) matchCandidate(ctx context.Context, userID string, cand *Candida
 // the first candidate as the initial choice. When attachASIN is non-empty, it
 // is attached onto every returned candidate.
 func (s *Store) resolveTextCheck(ctx context.Context, userID, q string, resolver Resolver, res *CheckResult, attachASIN string) (*WorkDetail, string, error) {
+	// Input with no searchable terms (e.g. "!!!") must not fall through to an
+	// unfiltered ListWorks or an upstream search: it is simply not in the library.
+	if db.FTSQuery(q) == "" {
+		return nil, "", nil
+	}
 	matches, _, err := s.ListWorks(ctx, userID, ListFilter{Query: q, Limit: 8, family: true})
 	if err != nil {
 		return nil, "", err

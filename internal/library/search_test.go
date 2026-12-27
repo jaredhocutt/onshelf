@@ -150,3 +150,34 @@ func TestCheckTextMissReturnsUpstreamCandidates(t *testing.T) {
 		t.Fatalf("outage: %+v %v", c, err)
 	}
 }
+
+func TestCheckPunctuationOnlyQueryNeverMatches(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, alice, bob := audiobookFixture(t)
+	aliceWork, err := s.CreateWork(ctx, alice, CreateWorkInput{Title: "Dune", Authors: []string{"Frank Herbert"}, Owned: true, Format: "ebook"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddContentWarning(ctx, alice, aliceWork.ID, ContentWarningInput{Label: "Gore", Severity: "graphic"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateWork(ctx, bob, CreateWorkInput{Title: "Emma", Authors: []string{"Jane Austen"}, Owned: true, Format: "ebook"}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, q := range []string{"!!!", "?!", "--"} {
+		r := &recordingResolver{found: []CandidateBook{{Title: "Brand New Book", Authors: []string{"Someone"}, OpenLibraryWorkKey: "/works/new"}}}
+		c, err := s.CheckBook(ctx, alice, q, r)
+		if err != nil {
+			t.Fatalf("%q: %v", q, err)
+		}
+		if c.Verdict != "not_in_library" || c.MatchedBy != "none" || c.Work != nil || c.Matches != nil ||
+			c.Candidates != nil || c.Candidate != nil || len(c.ContentWarnings) != 0 || c.HouseholdActivity != nil {
+			t.Fatalf("%q: %+v", q, c)
+		}
+		if r.calls != 0 || r.searches != 0 {
+			t.Fatalf("%q reached resolver: calls=%d searches=%d", q, r.calls, r.searches)
+		}
+	}
+}
