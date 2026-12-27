@@ -149,16 +149,16 @@ func (s *Server) setSSOAttemptCookie(w http.ResponseWriter, value string, maxAge
 // local admin account exists.
 func (s *Server) ssoReady(w http.ResponseWriter, r *http.Request) bool {
 	if s.cfg.SSO == nil {
-		redirectSSOError(w, r, "disabled", "sso is not enabled")
+		s.redirectSSOError(w, r, "disabled", "sso is not enabled")
 		return false
 	}
 	n, err := s.cfg.Auth.UserCount(r.Context())
 	if err != nil {
-		redirectSSOError(w, r, "failed", "count users: %v", err)
+		s.redirectSSOError(w, r, "failed", "count users: %v", err)
 		return false
 	}
 	if n == 0 {
-		redirectSSOError(w, r, "setup_required", "initial local setup must be completed before sso sign-in")
+		s.redirectSSOError(w, r, "setup_required", "initial local setup must be completed before sso sign-in")
 		return false
 	}
 	return true
@@ -172,7 +172,7 @@ func (s *Server) handleSSOStart(w http.ResponseWriter, r *http.Request) {
 
 	target, err := s.cfg.SSO.AuthCodeURL(attempt.State, attempt.PKCEVerifier, attempt.Nonce)
 	if err != nil {
-		redirectSSOError(w, r, ssoErrorCode(err), "build authorization url: %v", err)
+		s.redirectSSOError(w, r, ssoErrorCode(err), "build authorization url: %v", err)
 		return
 	}
 	s.setSSOAttemptCookie(w, s.ssoAttempts.seal(attempt), int(ssoAttemptTTL/time.Second))
@@ -188,48 +188,49 @@ func (s *Server) handleSSOCallback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	cookie, err := r.Cookie(ssoAttemptCookieName)
 	if err != nil {
-		redirectSSOError(w, r, "expired", "callback without sso attempt cookie")
+		s.redirectSSOError(w, r, "expired", "callback without sso attempt cookie")
 		return
 	}
 	attempt, err := s.ssoAttempts.open(cookie.Value, q.Get("state"))
 	if err != nil {
-		redirectSSOError(w, r, "expired", "invalid sso sign-in attempt: %v", err)
+		s.redirectSSOError(w, r, "expired", "invalid sso sign-in attempt: %v", err)
 		return
 	}
 	if q.Get("error") != "" {
-		redirectSSOError(w, r, "cancelled", "provider did not complete sign-in")
+		s.redirectSSOError(w, r, "cancelled", "provider did not complete sign-in")
 		return
 	}
 	code := q.Get("code")
 	if code == "" {
-		redirectSSOError(w, r, "expired", "callback missing authorization code")
+		s.redirectSSOError(w, r, "expired", "callback missing authorization code")
 		return
 	}
 
 	identity, err := s.cfg.SSO.Exchange(r.Context(), code, attempt.PKCEVerifier, attempt.Nonce)
 	if err != nil {
-		redirectSSOError(w, r, ssoErrorCode(err), "exchange failed: %v", err)
+		s.redirectSSOError(w, r, ssoErrorCode(err), "exchange failed: %v", err)
 		return
 	}
 	if !s.ssoAttempts.spend(attempt) {
-		redirectSSOError(w, r, "expired", "sso sign-in attempt already redeemed")
+		s.redirectSSOError(w, r, "expired", "sso sign-in attempt already redeemed")
 		return
 	}
 	u, err := s.cfg.Auth.ResolveSSOIdentity(r.Context(), identity, s.cfg.SSO.Policy())
 	if err != nil {
-		redirectSSOError(w, r, ssoErrorCode(err), "resolve identity failed: %v", err)
+		s.redirectSSOError(w, r, ssoErrorCode(err), "resolve identity failed: %v", err)
 		return
 	}
 	if err := s.revokePresentedSession(r); err != nil {
-		redirectSSOError(w, r, "failed", "%v", err)
+		s.redirectSSOError(w, r, "failed", "%v", err)
 		return
 	}
 	tok, exp, err := s.cfg.Auth.CreateSession(r.Context(), u.ID)
 	if err != nil {
-		redirectSSOError(w, r, ssoErrorCode(err), "create session failed: %v", err)
+		s.redirectSSOError(w, r, ssoErrorCode(err), "create session failed: %v", err)
 		return
 	}
 	s.setSessionCookie(w, tok, exp)
+	s.audit(withCaller(r, u, nil), "auth.sso_login", "success", u.ID)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -249,7 +250,8 @@ func ssoErrorCode(err error) string {
 // redirectSSOError logs the detailed cause server-side and redirects the browser
 // to the SPA with a stable contract error code, never carrying provider
 // payloads, codes or tokens.
-func redirectSSOError(w http.ResponseWriter, r *http.Request, code, format string, args ...any) {
+func (s *Server) redirectSSOError(w http.ResponseWriter, r *http.Request, code, format string, args ...any) {
 	log.Printf("sso: "+format+" (code=%s)", append(args, code)...)
+	s.audit(r, "auth.sso_login", "failure", "", "reason", code)
 	http.Redirect(w, r, "/?sso_error="+code, http.StatusSeeOther)
 }

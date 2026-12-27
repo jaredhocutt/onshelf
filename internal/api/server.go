@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/netip"
@@ -31,6 +32,7 @@ var openAPIFS embed.FS
 var openAPISpec, _ = openAPIFS.ReadFile("openapi.yaml")
 
 type Config struct {
+	AuditLogger    *slog.Logger
 	Auth           *auth.Store
 	Library        *library.Store
 	Resolver       *metadata.Resolver
@@ -343,7 +345,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		u, grant, err := s.resolveRESTCaller(r)
 		if errors.Is(err, auth.ErrInvalidAccessToken) {
-			writeInvalidToken(w, err)
+			s.writeInvalidToken(w, r, err)
 			return
 		}
 		if err != nil {
