@@ -9,6 +9,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"net/netip"
 	"path"
 	"strings"
 	"time"
@@ -46,6 +47,7 @@ type Config struct {
 	// EmbeddingIndexer is the catalog embedding worker; nil only skips the immediate wake.
 	EmbeddingIndexer *llm.EmbeddingIndexer
 	CookieSecure     bool
+	TrustedProxies   []netip.Prefix
 	// DiscoverNotify wakes the Discover worker after a refresh request; nil skips the wake.
 	DiscoverNotify func()
 	// ReleaseChecker runs explicit live checks against GitHub's latest public release; nil disables checks (503) while GET still returns running build info.
@@ -65,7 +67,7 @@ type Server struct {
 }
 
 func NewServer(cfg Config) *Server {
-	s := &Server{cfg: cfg, mux: http.NewServeMux(), ssoAttempts: newSSOAttempts(), authLimits: newAuthLimiter()}
+	s := &Server{cfg: cfg, mux: http.NewServeMux(), ssoAttempts: newSSOAttempts(), authLimits: newAuthLimiter(cfg.TrustedProxies)}
 	if cfg.Embeddings != nil {
 		s.search.Embedder = llm.NewQueryEmbedder(cfg.Embeddings)
 	}

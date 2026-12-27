@@ -243,7 +243,7 @@ func TestClientAddr(t *testing.T) {
 		for _, v := range tc.xff {
 			req.Header.Add("X-Forwarded-For", v)
 		}
-		if got := clientAddr(req); got != tc.want {
+		if got := clientAddr(req, nil); got != tc.want {
 			t.Errorf("clientAddr(%s, %v) = %q, want %q", tc.remote, tc.xff, got, tc.want)
 		}
 	}
@@ -251,7 +251,7 @@ func TestClientAddr(t *testing.T) {
 
 func TestAuthLimiterIsBounded(t *testing.T) {
 	t.Parallel()
-	l := newAuthLimiter()
+	l := newAuthLimiter(nil)
 	for i := range authMaxTracked + 50 {
 		l.account.reserve(fmt.Sprintf("login:%d", i), time.Now())
 		l.client.reserve(fmt.Sprintf("client-%d", i), time.Now())
@@ -277,5 +277,38 @@ func TestAuthLimiterIsBounded(t *testing.T) {
 	}
 	for _, finish := range finishes {
 		finish(nil, false)
+	}
+}
+
+func TestTrustedProxies(t *testing.T) {
+	t.Parallel()
+	for _, value := range []string{"10.0.0.0/33", "nope", "10.0.0.1,,10.0.0.2"} {
+		if _, err := ParseTrustedProxies(value); err == nil {
+			t.Errorf("ParseTrustedProxies(%q) error = %v", value, err)
+		}
+	}
+	prefixes, err := ParseTrustedProxies(" 10.0.0.0/8, 192.0.2.1, ::ffff:192.0.2.2 ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		remote string
+		xff    []string
+		want   string
+	}{
+		{"10.0.0.2:80", []string{"198.51.100.1, 203.0.113.5", "192.0.2.1, 10.0.0.3"}, "203.0.113.5"},
+		{"10.0.0.2:80", []string{"198.51.100.1, bad, 10.0.0.3"}, "10.0.0.2"},
+		{"10.0.0.2:80", []string{"192.0.2.1, ::ffff:192.0.2.2"}, "10.0.0.2"},
+		{"203.0.113.1:80", []string{"198.51.100.1"}, "203.0.113.1"},
+		{"10.0.0.2:80", []string{"::ffff:198.51.100.1"}, "198.51.100.1"},
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = tc.remote
+		for _, value := range tc.xff {
+			r.Header.Add("X-Forwarded-For", value)
+		}
+		if got := clientAddr(r, prefixes); got != tc.want {
+			t.Errorf("clientAddr(%q, %v) = %q, want %q", tc.remote, tc.xff, got, tc.want)
+		}
 	}
 }
