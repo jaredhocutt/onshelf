@@ -100,7 +100,7 @@ type Resolver interface {
 	Search(ctx context.Context, query string) ([]CandidateBook, error)
 }
 
-func encodeStringSlice(items []string) string {
+func normalizeStringSlice(items []string) []string {
 	seen := make(map[string]struct{}, len(items))
 	clean := make([]string, 0, len(items))
 	for _, it := range items {
@@ -115,7 +115,11 @@ func encodeStringSlice(items []string) string {
 		seen[k] = struct{}{}
 		clean = append(clean, t)
 	}
-	b, _ := json.Marshal(clean)
+	return clean
+}
+
+func encodeStringSlice(items []string) string {
+	b, _ := json.Marshal(normalizeStringSlice(items))
 	return string(b)
 }
 
