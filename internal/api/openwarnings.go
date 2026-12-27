@@ -50,6 +50,7 @@ func (s *Server) handlePutOpenWarnings(w http.ResponseWriter, r *http.Request) {
 		mapErr(w, err)
 		return
 	}
+	s.audit(r, "settings.openwarnings.update", "success", "")
 	st, err := s.cfg.OpenWarnings.Status(r.Context())
 	if err != nil {
 		mapErr(w, err)

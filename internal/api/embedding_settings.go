@@ -40,6 +40,7 @@ func (s *Server) handlePutEmbeddingSettings(w http.ResponseWriter, r *http.Reque
 		writeEmbeddingErr(w, err)
 		return
 	}
+	s.audit(r, "settings.embedding.update", "success", "")
 	if st.Enabled {
 		s.cfg.EmbeddingIndexer.Notify()
 	}

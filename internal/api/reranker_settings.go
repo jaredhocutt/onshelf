@@ -45,6 +45,7 @@ func (s *Server) handlePutRerankerSettings(w http.ResponseWriter, r *http.Reques
 		writeRerankerErr(w, err)
 		return
 	}
+	s.audit(r, "settings.reranker.update", "success", "")
 	writeJSON(w, http.StatusOK, st)
 }
 
