@@ -296,3 +296,95 @@ func TestImpressionExtractionBackfillIsCallerScoped(t *testing.T) {
 		t.Fatalf("bob touched: %q", st)
 	}
 }
+
+func TestImpressionExtractionHouseholdIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, alice := catalogFixture(t)
+	bob, err := auth.NewStore(s.db).CreateUser(ctx, "bob@example.test", "Bob", "password123", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enableLLM(t, s, true)
+	w, err := s.CreateWork(ctx, alice, CreateWorkInput{Title: "Shared Work", Authors: []string{"Some Author"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE works SET genres_json = '["Sci-Fi"]' WHERE id = ?`, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	revealTo(t, s, bob.ID, w.ID)
+
+	str := func(v string) *string { return &v }
+	aliceRating, bobRating := 4.25, 1.5
+	if _, err := s.AddReadRun(ctx, alice, w.ID, ReadRunInput{Status: "finished", Format: "hardcover", FinishedAt: "2026-01-10"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddReadRun(ctx, bob.ID, w.ID, ReadRunInput{Status: "dnf", Format: "audiobook", FinishedAt: "2026-02-20"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertUserState(ctx, alice, w.ID, UserStateInput{Status: str("read"), Rating: &aliceRating, Reflection: str("alice quiet reflection")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertUserState(ctx, bob.ID, w.ID, UserStateInput{Status: str("dnf"), Rating: &bobRating, Reflection: str("bob blunt reflection")}); err != nil {
+		t.Fatal(err)
+	}
+
+	jobs, err := s.ListPendingExtractions(ctx, 10)
+	if err != nil || len(jobs) != 2 {
+		t.Fatalf("pending jobs len=%d %+v err=%v", len(jobs), jobs, err)
+	}
+	byUser := map[string]ExtractionJob{}
+	for _, j := range jobs {
+		byUser[j.UserID] = j
+	}
+	cases := []struct {
+		userID     string
+		status     string
+		rating     float64
+		format     string
+		reflection string
+		wantJSON   string
+		forbid     []string
+	}{
+		{
+			userID:     alice,
+			status:     "read",
+			rating:     aliceRating,
+			format:     "hardcover",
+			reflection: "alice quiet reflection",
+			wantJSON:   `{"disposition":"read","rating":4.25,"format":"hardcover","genres":["Sci-Fi"],"reflection":"alice quiet reflection"}`,
+			forbid:     []string{"bob blunt reflection", "audiobook", `"disposition":"dnf"`, `"rating":1.5`},
+		},
+		{
+			userID:     bob.ID,
+			status:     "dnf",
+			rating:     bobRating,
+			format:     "audiobook",
+			reflection: "bob blunt reflection",
+			wantJSON:   `{"disposition":"dnf","rating":1.5,"format":"audiobook","genres":["Sci-Fi"],"reflection":"bob blunt reflection"}`,
+			forbid:     []string{"alice quiet reflection", "hardcover", `"disposition":"read"`, `"rating":4.25`},
+		},
+	}
+	for _, tc := range cases {
+		j, ok := byUser[tc.userID]
+		if !ok {
+			t.Fatalf("missing job for user %s", tc.userID)
+		}
+		if j.WorkID != w.ID || j.Status != tc.status || j.Rating == nil || *j.Rating != tc.rating || j.Format != tc.format || j.Reflection != tc.reflection {
+			t.Fatalf("job mismatch for %s: %+v", tc.userID, j)
+		}
+		raw, err := json.Marshal(j.Prompt())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(raw) != tc.wantJSON {
+			t.Fatalf("prompt for %s:\ngot:  %s\nwant: %s", tc.userID, raw, tc.wantJSON)
+		}
+		for _, leaked := range tc.forbid {
+			if strings.Contains(string(raw), leaked) {
+				t.Fatalf("prompt for %s leaked %q: %s", tc.userID, leaked, raw)
+			}
+		}
+	}
+}
