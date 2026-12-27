@@ -21,11 +21,6 @@ func NormalizeISBN(raw string) (isbn10, isbn13 string, ok bool) {
 	return "", "", false
 }
 
-// ParseISBNInput returns true if raw looks like a valid ISBN-10 or ISBN-13.
-func ParseISBNInput(raw string) (isbn10, isbn13 string, ok bool) {
-	return NormalizeISBN(raw)
-}
-
 func validISBN10(s string) bool {
 	if len(s) != 10 {
 		return false
