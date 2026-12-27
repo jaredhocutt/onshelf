@@ -48,7 +48,7 @@ func TestExtractorIndexesWorkTags(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	settings, err := NewStore(ctx, conn, dir)
+	settings, err := NewStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,20 +227,11 @@ func TestExtractorRecordsDisabledAndDecryptOutcomes(t *testing.T) {
 	ext.ProcessPending()
 	check("disabled", "disabled")
 
-	// A different key file cannot decrypt the stored credential.
+	// A different master key cannot decrypt the stored credential.
 	if _, err := settings.Save(ctx, Update{Enabled: true, BaseURL: "http://127.0.0.1:1/v1", ModelID: "m", APIKey: ptr("sk-secret-key")}); err != nil {
 		t.Fatal(err)
 	}
-	otherDir := t.TempDir()
-	otherConn, err := db.Open(filepath.Join(otherDir, "other.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = otherConn.Close() })
-	if _, err := NewStore(ctx, otherConn, otherDir); err != nil { // creates otherDir/llm.key
-		t.Fatal(err)
-	}
-	wrongKey, err := NewStore(ctx, conn, otherDir)
+	wrongKey, err := NewStore(conn, otherMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}

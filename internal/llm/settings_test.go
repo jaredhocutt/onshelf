@@ -6,12 +6,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/jduncan-rva/onshelf/internal/db"
+	"github.com/jduncan-rva/onshelf/internal/secretkey"
 )
 
 func newTestStore(t *testing.T) (*Store, *sql.DB, string) {
@@ -22,12 +22,27 @@ func newTestStore(t *testing.T) (*Store, *sql.DB, string) {
 		t.Fatalf("open db: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	store, err := NewStore(context.Background(), conn, dir)
+	store, err := NewStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatalf("new store: %v", err)
 	}
 	return store, conn, dir
 }
+
+func masterKey(t *testing.T, seed byte) *secretkey.MasterKey {
+	t.Helper()
+	m, err := secretkey.NewMasterKey(bytes.Repeat([]byte{seed}, secretkey.Size))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// testMasterKey is the fixed key shared by this package's fixtures.
+func testMasterKey(t *testing.T) *secretkey.MasterKey { return masterKey(t, 1) }
+
+// otherMasterKey is a distinct valid key that cannot open testMasterKey blobs.
+func otherMasterKey(t *testing.T) *secretkey.MasterKey { return masterKey(t, 9) }
 
 func ptr(s string) *string { return &s }
 
@@ -86,58 +101,42 @@ func TestStoreKeyEncryptKeepReplaceClear(t *testing.T) {
 	if cfg, err = store.Config(ctx); err != nil || cfg.apiKey != "sk-new" {
 		t.Fatalf("replaced key = %q, %v", cfg.apiKey, err)
 	}
-	// Reopen with the same key file decrypts; missing or corrupt key file fails loudly.
-	if _, err := NewStore(ctx, conn, dir); err != nil {
+	// Reopen with the same master key decrypts. A different key (as with
+	// ciphertext sealed under a legacy key file) does not gate construction,
+	// fails on use, and can be re-saved.
+	reopened, err := NewStore(conn, testMasterKey(t))
+	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	keyPath := filepath.Join(dir, KeyFileName)
-	orig, err := os.ReadFile(keyPath)
+	if cfg, err := reopened.Config(ctx); err != nil || cfg.apiKey != "sk-new" {
+		t.Fatalf("reopened key = %q, %v", cfg.apiKey, err)
+	}
+	other, err := NewStore(conn, otherMasterKey(t))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("foreign ciphertext must not gate construction: %v", err)
 	}
-	if err := os.Remove(keyPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NewStore(ctx, conn, dir); err == nil {
-		t.Fatal("expected missing key error with stored api key")
-	}
-	if err := os.WriteFile(keyPath, []byte("corrupt"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NewStore(ctx, conn, dir); err == nil {
-		t.Fatal("expected corrupt key error")
-	}
-	// A different (but valid) key cannot decrypt the stored ciphertext.
-	if err := os.Remove(keyPath); err != nil {
-		t.Fatal(err)
-	}
-	otherDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(otherDir, KeyFileName), bytes.Repeat([]byte{7}, 32), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	other, err := NewStore(ctx, conn, otherDir)
-	if err != nil {
-		t.Fatal(err)
+	if st, err := other.Get(ctx); err != nil || !st.APIKeySet {
+		t.Fatalf("get with mismatched key = %+v, %v", st, err)
 	}
 	if _, err := other.Config(ctx); !errors.Is(err, ErrDecrypt) {
 		t.Fatalf("foreign key decrypt: %v", err)
 	}
-	if err := os.WriteFile(keyPath, orig, 0o600); err != nil {
+	if _, err := other.Save(ctx, Update{BaseURL: "http://localhost:11434/v1", ModelID: "m2", APIKey: ptr("sk-resaved")}); err != nil {
 		t.Fatal(err)
 	}
+	if cfg, err := other.Config(ctx); err != nil || cfg.apiKey != "sk-resaved" {
+		t.Fatalf("re-saved key = %q, %v", cfg.apiKey, err)
+	}
 
-	// Clear: the key file is no longer required.
-	if st, err = store.Save(ctx, Update{APIKey: ptr("")}); err != nil || st.APIKeySet {
+	// Clear.
+	if st, err = other.Save(ctx, Update{APIKey: ptr("")}); err != nil || st.APIKeySet {
 		t.Fatalf("clear = %+v, %v", st, err)
 	}
 	if rawKey(t, conn) != nil {
 		t.Fatal("clear left ciphertext behind")
 	}
-	if err := os.Remove(keyPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NewStore(ctx, conn, dir); err != nil {
-		t.Fatalf("reopen without stored key: %v", err)
+	if keys, err := filepath.Glob(filepath.Join(dir, "*.key")); err != nil || len(keys) != 0 {
+		t.Fatalf("no key files may be created in the data dir: %v, %v", keys, err)
 	}
 }
 

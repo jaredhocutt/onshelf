@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jduncan-rva/onshelf/internal/library"
+	"github.com/jduncan-rva/onshelf/internal/secretkey"
 )
 
 const (
@@ -24,7 +25,7 @@ const (
 type Config struct {
 	DB             *sql.DB
 	Library        *library.Store
-	DataDir        string
+	MasterKey      *secretkey.MasterKey
 	AllowedURLsEnv string
 	HTTPClient     *http.Client
 	PollInterval   time.Duration
@@ -125,7 +126,7 @@ func NewService(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	creds, err := NewCredentialStore(context.Background(), cfg.DB, cfg.DataDir)
+	creds, err := NewCredentialStore(cfg.DB, cfg.MasterKey)
 	if err != nil {
 		return nil, err
 	}

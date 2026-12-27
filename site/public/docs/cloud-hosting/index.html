@@ -117,6 +117,7 @@
               <li><strong>A single instance (replica count = 1).</strong> SQLite expects one writer process on local block storage.</li>
               <li><strong>TLS termination</strong> (with <code>ONSHELF_COOKIE_SECURE=1</code>) so camera scanning, Offline Mode, and session cookies work securely.</li>
             </ul>
+            <p>Many PaaS platforms terminate TLS at a load balancer that connects to OnShelf from an internal address. Auth throttling then sees the balancer rather than the visitor, so set <code>ONSHELF_TRUSTED_PROXIES</code> to the address that balancer connects from (for example, <code>ONSHELF_TRUSTED_PROXIES=10.0.0.5</code>). List only that exact address, never a broad range. Leave it unset if your platform connects over loopback. See <a class="inline-link" href="/docs/self-hosting/#trusted-proxies">Trusted proxies</a> in the self-hosting guide.</p>
             <p>The container image listens on <code>PORT</code> (default <code>8089</code>), so platforms that inject <code>PORT</code> work without extra flags. Background workers (metadata enrichment, Audiobookshelf sync, Discover) pause while a scale-to-zero machine sleeps and resume on wake.</p>
 
             <h2 id="railway">Railway</h2>

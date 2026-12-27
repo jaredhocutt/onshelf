@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 
@@ -61,6 +60,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setSessionCookie(w, tok, exp)
+	s.audit(withCaller(r, u, nil), "auth.setup", "success", u.ID)
 	writeJSON(w, http.StatusCreated, map[string]any{"user": u})
 }
 
@@ -75,11 +75,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	finish, ok := s.authLimits.begin(w, r, "login:"+strings.TrimSpace(strings.ToLower(body.Email)))
 	if !ok {
+		if r.Context().Err() == nil {
+			s.audit(r, "auth.login", "throttled", "", "account_fingerprint", accountFingerprint(body.Email))
+		}
 		return
 	}
 	u, tok, exp, err := s.cfg.Auth.LoginPassword(r.Context(), body.Email, body.Password)
 	finish(err, errors.Is(err, auth.ErrInvalidCreds))
 	if err != nil {
+		s.audit(r, "auth.login", "failure", "", "account_fingerprint", accountFingerprint(body.Email))
 		mapErr(w, err)
 		return
 	}
@@ -88,6 +92,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setSessionCookie(w, tok, exp)
+	s.audit(withCaller(r, u, nil), "auth.login", "success", u.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }
 
@@ -105,6 +110,7 @@ func (s *Server) revokePresentedSession(r *http.Request) error {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	u, _, _ := s.resolveRESTCaller(r)
 	if c, err := r.Cookie(auth.SessionCookieName); err == nil && c.Value != "" {
 		if err := s.cfg.Auth.DeleteSession(r.Context(), c.Value); err != nil {
 			mapErr(w, err)
@@ -112,6 +118,10 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.clearSessionCookie(w)
+	if u != nil {
+		r = withCaller(r, u, nil)
+	}
+	s.audit(r, "auth.logout", "success", "")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -137,14 +147,19 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	userID := currentUser(r).ID
 	finish, ok := s.authLimits.begin(w, r, "password:"+userID)
 	if !ok {
+		if r.Context().Err() == nil {
+			s.audit(r, "auth.password_change", "throttled", userID)
+		}
 		return
 	}
 	err := s.cfg.Auth.ChangePassword(r.Context(), userID, body.CurrentPassword, body.NewPassword, keepSessionToken)
 	finish(err, errors.Is(err, auth.ErrWrongPassword))
 	if err != nil {
+		s.audit(r, "auth.password_change", "failure", userID)
 		mapErr(w, err)
 		return
 	}
+	s.audit(r, "auth.password_change", "success", userID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -165,6 +180,7 @@ func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 		mapErr(w, err)
 		return
 	}
+	s.audit(r, "user.password_reset", "success", id)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -190,6 +206,7 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		mapErr(w, err)
 		return
 	}
+	s.audit(r, "api_key.create", "success", key.ID)
 	writeJSON(w, http.StatusCreated, map[string]any{"api_key": key, "token": raw})
 }
 
@@ -198,6 +215,7 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 		mapErr(w, err)
 		return
 	}
+	s.audit(r, "api_key.revoke", "success", r.PathValue("id"))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -229,6 +247,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		mapErr(w, err)
 		return
 	}
+	s.audit(r, "user.create", "success", u.ID)
 	writeJSON(w, http.StatusCreated, u)
 }
 
@@ -280,8 +299,9 @@ func (s *Server) resolveRESTCaller(r *http.Request) (*auth.User, *auth.AccessTok
 
 // writeInvalidToken answers a rejected OIDC access token with an RFC 6750
 // challenge; the reason is logged, never returned (it holds no raw token).
-func writeInvalidToken(w http.ResponseWriter, err error) {
-	log.Printf("api: rejected OIDC access token: %v", err)
+func (s *Server) writeInvalidToken(w http.ResponseWriter, r *http.Request, err error) {
+	_ = err
+	s.audit(r, "auth.access_token", "failure", "", "reason", "invalid_token")
 	w.Header().Set("WWW-Authenticate", `Bearer realm="onshelf", error="invalid_token"`)
 	writeErr(w, http.StatusUnauthorized, "invalid_token")
 }

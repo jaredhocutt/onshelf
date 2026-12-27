@@ -141,7 +141,7 @@ func TestAudiobookshelfDisabledAllowlist(t *testing.T) {
 
 	// Link credentials while the allowlist still permits the mock server.
 	enabled, err := audiobookshelf.NewService(audiobookshelf.Config{
-		DB: conn, Library: libStore, DataDir: dir, AllowedURLsEnv: mock.srv.URL + "/",
+		DB: conn, Library: libStore, MasterKey: testMasterKey(t), AllowedURLsEnv: mock.srv.URL + "/",
 	})
 	if err != nil {
 		t.Fatalf("new enabled service: %v", err)
@@ -158,7 +158,7 @@ func TestAudiobookshelfDisabledAllowlist(t *testing.T) {
 
 	// Same database, allowlist cleared.
 	disabled, err := audiobookshelf.NewService(audiobookshelf.Config{
-		DB: conn, Library: libStore, DataDir: dir, AllowedURLsEnv: "",
+		DB: conn, Library: libStore, MasterKey: testMasterKey(t), AllowedURLsEnv: "",
 	})
 	if err != nil {
 		t.Fatalf("new disabled service: %v", err)
@@ -294,7 +294,7 @@ func setupEnabledAPIHarness(t *testing.T) (*apiTestHarness, *mockAPIABS, string,
 
 	mock := startMockAPIABS(t)
 	svc, err := audiobookshelf.NewService(audiobookshelf.Config{
-		DB: conn, Library: libStore, DataDir: dir, AllowedURLsEnv: mock.srv.URL + "/",
+		DB: conn, Library: libStore, MasterKey: testMasterKey(t), AllowedURLsEnv: mock.srv.URL + "/",
 	})
 	if err != nil {
 		t.Fatalf("new service: %v", err)
@@ -688,7 +688,7 @@ func setupPreemptAPIHarness(t *testing.T) (*apiTestHarness, *mockPreemptAPIABS, 
 
 	mock := startMockPreemptAPIABS(t)
 	svc, err := audiobookshelf.NewService(audiobookshelf.Config{
-		DB: conn, Library: libStore, DataDir: dir, AllowedURLsEnv: mock.srv.URL,
+		DB: conn, Library: libStore, MasterKey: testMasterKey(t), AllowedURLsEnv: mock.srv.URL,
 		PollInterval: 30 * time.Millisecond, SyncTimeout: 5 * time.Second,
 	})
 	if err != nil {
@@ -982,7 +982,7 @@ func TestAudiobookshelfAPISimultaneousFailureMapping(t *testing.T) {
 			t.Cleanup(upstream.Close)
 
 			svc, err := audiobookshelf.NewService(audiobookshelf.Config{
-				DB: conn, Library: libStore, DataDir: dir, AllowedURLsEnv: upstream.URL,
+				DB: conn, Library: libStore, MasterKey: testMasterKey(t), AllowedURLsEnv: upstream.URL,
 			})
 			if err != nil {
 				t.Fatalf("new service: %v", err)

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,7 +15,23 @@ import (
 	"github.com/jduncan-rva/onshelf/internal/db"
 	"github.com/jduncan-rva/onshelf/internal/library"
 	"github.com/jduncan-rva/onshelf/internal/llm"
+	"github.com/jduncan-rva/onshelf/internal/secretkey"
 )
+
+func apiMasterKey(t *testing.T, seed byte) *secretkey.MasterKey {
+	t.Helper()
+	m, err := secretkey.NewMasterKey(bytes.Repeat([]byte{seed}, secretkey.Size))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// testMasterKey is the fixed master key shared by this package's fixtures.
+func testMasterKey(t *testing.T) *secretkey.MasterKey { return apiMasterKey(t, 1) }
+
+// foreignMasterKey is a distinct valid key that cannot open testMasterKey blobs.
+func foreignMasterKey(t *testing.T) *secretkey.MasterKey { return apiMasterKey(t, 9) }
 
 func TestHouseholdLLMSettingsAPI(t *testing.T) {
 	t.Parallel()
@@ -26,7 +41,7 @@ func TestHouseholdLLMSettingsAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	store, err := llm.NewStore(context.Background(), conn, dir)
+	store, err := llm.NewStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +187,7 @@ func TestHouseholdLLMDecryptRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	store, err := llm.NewStore(ctx, conn, dir)
+	store, err := llm.NewStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,12 +258,8 @@ func TestHouseholdLLMDecryptRecovery(t *testing.T) {
 		}
 	}
 
-	// Open a store against the same DB with a mismatched llm.key.
-	otherDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(otherDir, llm.KeyFileName), bytes.Repeat([]byte{9}, 32), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	foreign, err := llm.NewStore(ctx, conn, otherDir)
+	// Open a store against the same DB with a mismatched master key.
+	foreign, err := llm.NewStore(conn, foreignMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}

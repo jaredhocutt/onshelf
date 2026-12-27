@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -17,9 +16,6 @@ import (
 
 	"github.com/jduncan-rva/onshelf/internal/secretkey"
 )
-
-// KeyFileName is the AES-256 key file (in the data dir) protecting the stored API key.
-const KeyFileName = "llm.key"
 
 const (
 	maxBaseURLLen = 2048
@@ -72,20 +68,14 @@ type Store struct {
 	now func() time.Time
 }
 
-// NewStore loads or creates <dataDir>/llm.key. It fails explicitly when an
-// encrypted API key is stored but the key file is missing or corrupt.
-func NewStore(ctx context.Context, conn *sql.DB, dataDir string) (*Store, error) {
+// NewStore derives the chat LLM API key encryption key from the master key. A
+// stored key sealed under a different key fails with ErrDecrypt on use until
+// it is saved again.
+func NewStore(conn *sql.DB, masterKey *secretkey.MasterKey) (*Store, error) {
 	if conn == nil {
 		return nil, fmt.Errorf("llm settings store: nil database")
 	}
-	if strings.TrimSpace(dataDir) == "" {
-		return nil, fmt.Errorf("llm settings store: data directory is required")
-	}
-	var stored int
-	if err := conn.QueryRowContext(ctx, `SELECT COUNT(1) FROM household_llm_settings WHERE encrypted_api_key IS NOT NULL`).Scan(&stored); err != nil {
-		return nil, fmt.Errorf("count stored llm api keys: %w", err)
-	}
-	box, err := secretkey.Load(filepath.Join(dataDir, KeyFileName), stored > 0)
+	box, err := masterKey.Box(secretkey.PurposeLLM)
 	if err != nil {
 		return nil, fmt.Errorf("llm settings: %w", err)
 	}

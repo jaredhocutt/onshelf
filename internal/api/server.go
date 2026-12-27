@@ -7,8 +7,10 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"log/slog"
 	"mime"
 	"net/http"
+	"net/netip"
 	"path"
 	"strings"
 	"time"
@@ -30,6 +32,7 @@ var openAPIFS embed.FS
 var openAPISpec, _ = openAPIFS.ReadFile("openapi.yaml")
 
 type Config struct {
+	AuditLogger    *slog.Logger
 	Auth           *auth.Store
 	Library        *library.Store
 	Resolver       *metadata.Resolver
@@ -46,6 +49,7 @@ type Config struct {
 	// EmbeddingIndexer is the catalog embedding worker; nil only skips the immediate wake.
 	EmbeddingIndexer *llm.EmbeddingIndexer
 	CookieSecure     bool
+	TrustedProxies   []netip.Prefix
 	// DiscoverNotify wakes the Discover worker after a refresh request; nil skips the wake.
 	DiscoverNotify func()
 	// ReleaseChecker runs explicit live checks against GitHub's latest public release; nil disables checks (503) while GET still returns running build info.
@@ -60,6 +64,7 @@ type Server struct {
 	handler     http.Handler
 	ssoAttempts *ssoAttempts
 	authLimits  *authLimiter
+	rateLimits  *endpointLimiter
 	importSlots chan struct{}
 	// search holds the optional hybrid-search embedder and reranker; nil stages are skipped.
 	search library.SearchProviders
@@ -70,7 +75,8 @@ func NewServer(cfg Config) *Server {
 		cfg:         cfg,
 		mux:         http.NewServeMux(),
 		ssoAttempts: newSSOAttempts(),
-		authLimits:  newAuthLimiter(),
+		authLimits:  newAuthLimiter(cfg.TrustedProxies),
+		rateLimits:  newEndpointLimiter(),
 		importSlots: make(chan struct{}, maxConcurrentImports),
 	}
 	if cfg.Embeddings != nil {
@@ -150,14 +156,14 @@ func (s *Server) routes() {
 
 	m.HandleFunc("GET /api/v1/offline-snapshot", s.handleOfflineSnapshot)
 	m.HandleFunc("GET /api/v1/check", s.requireAuth(s.handleCheck))
-	m.HandleFunc("GET /api/v1/lookup", s.requireAuth(s.handleLookup))
+	m.HandleFunc("GET /api/v1/lookup", s.requireAuth(s.rateLimit(rateClassMetadata, s.handleLookup)))
 
 	m.HandleFunc("GET /api/v1/works", s.requireAuth(s.handleListWorks))
 	m.HandleFunc("POST /api/v1/works", s.requireAuth(requireJSON(s.handleCreateWork)))
 	m.HandleFunc("GET /api/v1/works/{id}", s.requireAuth(s.handleGetWork))
 	m.HandleFunc("PATCH /api/v1/works/{id}", s.requireAuth(requireJSON(s.handleUpdateWork)))
 	m.HandleFunc("DELETE /api/v1/works/{id}", s.requireAuth(s.handleDeleteWork))
-	m.HandleFunc("POST /api/v1/works/{id}/enrich", s.requireAuth(s.handleEnrichWork))
+	m.HandleFunc("POST /api/v1/works/{id}/enrich", s.requireAuth(s.rateLimit(rateClassMetadata, s.handleEnrichWork)))
 
 	m.HandleFunc("POST /api/v1/works/{id}/copies", s.requireAuth(requireJSON(s.handleAddCopy)))
 	m.HandleFunc("PATCH /api/v1/copies/{id}", s.requireAuth(requireJSON(s.handleUpdateCopy)))
@@ -174,24 +180,24 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/export/json", s.requireAuth(s.handleExportJSON))
 	m.HandleFunc("GET /api/v1/authors", s.requireAuth(s.handleListAuthors))
 	m.HandleFunc("GET /api/v1/authors/{id}", s.requireAuth(s.handleGetAuthor))
-	m.HandleFunc("POST /api/v1/authors/{id}/enrich", s.requireAuth(s.handleEnrichAuthor))
+	m.HandleFunc("POST /api/v1/authors/{id}/enrich", s.requireAuth(s.rateLimit(rateClassMetadata, s.handleEnrichAuthor)))
 	m.HandleFunc("GET /api/v1/tags", s.requireAuth(s.handleListTags))
 	m.HandleFunc("GET /api/v1/impression-facets", s.requireAuth(s.handleImpressionFacets))
 	m.HandleFunc("GET /api/v1/genres", s.requireAuth(s.handleListGenres))
 	m.HandleFunc("GET /api/v1/series", s.requireAuth(s.handleListSeries))
 	m.HandleFunc("GET /api/v1/series/{id}", s.requireAuth(s.handleGetSeries))
-	m.HandleFunc("POST /api/v1/series/{id}/enrich", s.requireAuth(s.handleEnrichSeries))
+	m.HandleFunc("POST /api/v1/series/{id}/enrich", s.requireAuth(s.rateLimit(rateClassMetadata, s.handleEnrichSeries)))
 	m.HandleFunc("POST /api/v1/series/{id}/volumes/{position}/wishlist", s.requireAuth(s.handleWishlistSeriesVolume))
 	m.HandleFunc("GET /api/v1/discover", s.requireAuth(s.handleGetDiscover))
-	m.HandleFunc("POST /api/v1/discover/refresh", s.requireAuth(s.handleRefreshDiscover))
+	m.HandleFunc("POST /api/v1/discover/refresh", s.requireAuth(s.rateLimit(rateClassDiscover, s.handleRefreshDiscover)))
 	m.HandleFunc("POST /api/v1/discover/{id}/dismiss", s.requireAuth(s.handleDismissDiscover))
 	m.HandleFunc("POST /api/v1/discover/{id}/wishlist", s.requireAuth(s.handleWishlistDiscover))
 	m.HandleFunc("PUT /api/v1/goals/{year}", s.requireAuth(requireJSON(s.handleSetGoal)))
 	m.HandleFunc("DELETE /api/v1/goals/{year}", s.requireAuth(s.handleDeleteGoal))
 	m.HandleFunc("GET /api/v1/stats", s.requireAuth(s.handleStats))
-	m.HandleFunc("POST /api/v1/import/storygraph", s.requireAuth(s.handleImportStoryGraph))
-	m.HandleFunc("POST /api/v1/import/goodreads", s.requireAuth(s.handleImportGoodreads))
-	m.HandleFunc("POST /api/v1/import/isbns", s.requireAuth(s.handleImportISBNs))
+	m.HandleFunc("POST /api/v1/import/storygraph", s.requireAuth(s.rateLimit(rateClassImport, s.handleImportStoryGraph)))
+	m.HandleFunc("POST /api/v1/import/goodreads", s.requireAuth(s.rateLimit(rateClassImport, s.handleImportGoodreads)))
+	m.HandleFunc("POST /api/v1/import/isbns", s.requireAuth(s.rateLimit(rateClassImport, s.handleImportISBNs)))
 
 	s.registerAudiobookshelfRoutes(m)
 	s.registerLLMRoutes(m)
@@ -341,7 +347,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		u, grant, err := s.resolveRESTCaller(r)
 		if errors.Is(err, auth.ErrInvalidAccessToken) {
-			writeInvalidToken(w, err)
+			s.writeInvalidToken(w, r, err)
 			return
 		}
 		if err != nil {

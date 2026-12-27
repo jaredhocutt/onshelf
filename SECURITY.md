@@ -21,8 +21,42 @@ OnShelf is a self-hosted, single-binary application. Its security depends on how
 - **Data directory and master key.** The data directory (`ONSHELF_DATA_DIR`) holds the SQLite database and cover cache. Newly created data directories are `0700`; existing directories are not chmodded, so check them yourself. Stored Audiobookshelf tokens and AI provider API keys are encrypted at rest with AES-256-GCM using separate, domain-separated keys derived from a single externally provisioned 32-byte master key. `onshelf serve` requires exactly one of `ONSHELF_MASTER_KEY_FILE` (path to exactly 32 raw bytes, located outside `ONSHELF_DATA_DIR`) or `ONSHELF_MASTER_KEY_BASE64` (standard Base64 decoding to exactly 32 bytes). Startup fails loudly—without logging raw or encoded key material—if neither source is set, both are set, or the configured source is missing, unreadable, malformed, wrong length, or inside the data directory. OnShelf never creates key files in `ONSHELF_DATA_DIR` and has no `/data/*.key` fallback. A valid 32-byte master key that does not match existing ciphertext passes startup and fails at runtime when those credentials are decrypted. Offline CLI subcommands (`healthcheck`, `version`, `backup`, `check`, `import`, `export`, `user`) do not require the master key. Keep database backups and master-key backups separate so a leaked database snapshot cannot decrypt stored credentials.
 - **Master-key cutover and rollback.** Legacy `/data/*.key` files are not read and old ciphertexts are not migrated. After cutover, perform a one-time re-save of the user's Audiobookshelf token and the admin LLM, embeddings, and reranker API keys in Settings. A failed initial rollout before re-saving can revert to the previous image/unit and unchanged data; after re-saving, the old release cannot decrypt newly sealed credentials. Keep pre-cutover recovery material (pre-upgrade database backup and any legacy `*.key` files) protected and separate from the active data directory.
 - **Admin-configured endpoints.** LLM URLs are set by an administrator and are treated as trusted. Audiobookshelf URLs are entered per account, so they are trusted as configured by that account holder. OnShelf does not defend against a malicious endpoint a trusted operator chose to configure.
+- **Trusted proxies.** Auth throttling ignores `X-Forwarded-For` from untrusted peers. Loopback is trusted by default; `ONSHELF_TRUSTED_PROXIES` optionally adds comma-separated IPs or CIDRs (whitespace is trimmed; empty means unset). Configure only proxies that sanitize forwarding headers: for trusted peers, the chain is walked right-to-left across header lines to the first untrusted address, falling back to the peer on malformed or exhausted chains. Invalid entries prevent startup.
 - **Server timeouts.** The server bounds `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout` (set above the 90s LLM client timeout, about 120s) and `IdleTimeout`. Long-running import, export, sync, backfill and MCP routes get extended per-request deadlines. Keep it behind a proxy that also enforces request limits.
 - **Import and search bounds.** Uploads are size-limited and oversized ones are rejected with `413`. Concurrent imports are capped and excess requests get `429`. Row, ISBN and runs-per-row counts are capped. Search `q` is truncated to 256 characters and 16 terms. More than 20 `genre` filters or more than 20 `tag` filters returns `400`. Ratings reject NaN and Infinity values.
+- **Endpoint rate limits.** Expensive authenticated API routes enforce bounded in-memory, per-server fixed-window limits with per-user and strictly higher household-wide caps after authentication/admin checks (so unauthenticated or unauthorized calls consume no budget). Both buckets are checked atomically before either is consumed; rejected requests return `429` with a positive integer `Retry-After` header in seconds and JSON `{"error": "..."}`. Limits apply to imports (`POST /api/v1/import/storygraph`, `/import/goodreads`, `/import/isbns`: 10/15m per user, 20/15m household, alongside the 2 concurrent-import cap), metadata lookup and enrichment (`GET /api/v1/lookup`, `POST /api/v1/works/{id}/enrich`, `/authors/{id}/enrich`, `/series/{id}/enrich`: 60/1m per user, 120/1m household), Discover refresh (`POST /api/v1/discover/refresh`: 6/15m per user, 15/15m household), and AI extraction, tag indexing, and embedding backfills (`POST /api/v1/works/{id}/impression/extract`, `/impression-extractions/backfill`, `/works/{id}/tags/index`, `/works/tags/backfill`, `/household/embeddings/backfill`: 20/15m per user, 40/15m household).
 - **Formula-safe CSV export.** Exported CSV cells that start with spreadsheet formula characters are neutralised, so opening an export in a spreadsheet does not execute injected formulas. Re-importing an export remains lossless.
 
 Accounts are local bcrypt passwords, optional OIDC SSO, or SHA-256-hashed API keys. Protect API keys and passwords as you would any other credential.
+
+## Security audit log
+
+OnShelf emits structured JSON security audit records via `slog` with `msg` set to `"audit"` so operators can inspect and alert on authentication, account, API key, and integration changes in their existing log pipeline.
+
+### Record fields
+
+Each record includes:
+
+- `time` — RFC 3339 timestamp
+- `level` — log level
+- `msg` — always `"audit"`
+- `event` — event name (listed below)
+- `outcome` — `success`, `failure`, or `throttled`
+- `actor_id` — ID of the acting account when known
+- `actor_role` — role of the acting account when known
+- `target_id` — ID of the affected user, API key, or resource when applicable
+- `client_ip` — resolved client IP (honors `X-Forwarded-For` only from loopback or `ONSHELF_TRUSTED_PROXIES`)
+- `reason` — optional machine-readable reason on failures or throttled attempts
+- `account_fingerprint` — optional non-secret fingerprint on failed logins instead of the raw email
+
+### Audited events
+
+- **Authentication:** `auth.setup`, `auth.login`, `auth.logout`, `auth.sso_login`, `auth.access_token`, `auth.password_change`
+- **Accounts:** `user.create`, `user.password_reset`
+- **API keys:** `api_key.create`, `api_key.revoke`
+- **Settings:** `settings.llm.update`, `settings.embedding.update`, `settings.reranker.update`, `settings.openwarnings.update`, `settings.search_links.update`
+- **Connectors:** `audiobookshelf.link`, `audiobookshelf.unlink`
+
+### Redaction guarantee
+
+Audit records never include secrets or credential material: no passwords, password hashes, session tokens, API keys, OIDC tokens, `Authorization` headers, encryption keys, or provider keys.

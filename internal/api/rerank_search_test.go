@@ -92,11 +92,11 @@ func TestRerankedSearchRESTAndMCP(t *testing.T) {
 	t.Cleanup(rerankSrv.Close)
 
 	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
-	embeddings, err := llm.NewEmbeddingStore(ctx, conn, dir)
+	embeddings, err := llm.NewEmbeddingStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	reranker, err := llm.NewRerankerStore(ctx, conn, dir)
+	reranker, err := llm.NewRerankerStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -34,6 +34,7 @@ func (s *Server) handlePutAudiobookshelf(w http.ResponseWriter, r *http.Request)
 		writeAudiobookshelfErr(w, err)
 		return
 	}
+	s.audit(r, "audiobookshelf.link", "success", currentUser(r).ID)
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -42,6 +43,7 @@ func (s *Server) handleDeleteAudiobookshelf(w http.ResponseWriter, r *http.Reque
 		writeAudiobookshelfErr(w, err)
 		return
 	}
+	s.audit(r, "audiobookshelf.unlink", "success", currentUser(r).ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 

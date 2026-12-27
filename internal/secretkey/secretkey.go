@@ -1,41 +1,179 @@
-// Package secretkey loads or creates raw 32-byte AES-256 key files and seals
-// small secrets with AES-256-GCM (nonce || ciphertext) bound to caller AAD.
+// Package secretkey loads the operator-provisioned OnShelf master key, derives
+// per-purpose AES-256 keys from it with HKDF-SHA-256, and seals small secrets
+// with AES-256-GCM (nonce || ciphertext) bound to caller AAD.
 package secretkey
 
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
-	"log"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-// Size is the raw key length in bytes stored in a key file.
+// Size is the master key length in bytes.
 const Size = 32
 
-// ErrDecrypt reports a blob that fails authentication (wrong key, AAD, or tampering).
+// Environment variables naming the master key source; exactly one must be set.
+const (
+	EnvFile   = "ONSHELF_MASTER_KEY_FILE"
+	EnvBase64 = "ONSHELF_MASTER_KEY_BASE64"
+)
+
+// Purpose is a stable HKDF info label; each encrypted secret class has its own.
+// Changing a label makes every secret sealed under it undecryptable.
+type Purpose string
+
+const (
+	PurposeAudiobookshelf Purpose = "onshelf/v1/audiobookshelf-token"
+	PurposeLLM            Purpose = "onshelf/v1/llm-api-key"
+	PurposeEmbedding      Purpose = "onshelf/v1/embedding-api-key"
+	PurposeReranker       Purpose = "onshelf/v1/reranker-api-key"
+)
+
+// ErrDecrypt reports a blob that fails authentication (wrong key, purpose, AAD, or tampering).
 var ErrDecrypt = errors.New("secret could not be decrypted")
+
+// MasterKey holds the 32-byte master key. Its formatting is redacted.
+type MasterKey struct {
+	key [Size]byte
+}
+
+func (*MasterKey) String() string   { return "secretkey.MasterKey(redacted)" }
+func (*MasterKey) GoString() string { return "secretkey.MasterKey(redacted)" }
+
+// NewMasterKey wraps exactly Size raw bytes.
+func NewMasterKey(raw []byte) (*MasterKey, error) {
+	if len(raw) != Size {
+		return nil, fmt.Errorf("master key must be %d bytes, got %d", Size, len(raw))
+	}
+	m := &MasterKey{}
+	copy(m.key[:], raw)
+	return m, nil
+}
+
+// LoadMasterKey reads the master key from exactly one of EnvFile (a file of
+// exactly Size raw bytes outside dataDir) or EnvBase64 (standard Base64 of
+// exactly Size bytes). It never touches dataDir and errors never contain key
+// material.
+func LoadMasterKey(getenv func(string) string, dataDir string) (*MasterKey, error) {
+	path, encoded := getenv(EnvFile), getenv(EnvBase64)
+	switch {
+	case path != "" && encoded != "":
+		return nil, fmt.Errorf("both %s and %s are set; set exactly one", EnvFile, EnvBase64)
+	case path != "":
+		return loadFile(path, dataDir)
+	case encoded != "":
+		return decodeBase64(encoded)
+	default:
+		return nil, fmt.Errorf("master key is required: set %s or %s to a %d-byte key", EnvFile, EnvBase64, Size)
+	}
+}
+
+func loadFile(path, dataDir string) (*MasterKey, error) {
+	inside, err := within(path, dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", EnvFile, err)
+	}
+	if inside {
+		return nil, fmt.Errorf("%s must point outside ONSHELF_DATA_DIR so backups of the data directory do not carry the key", EnvFile)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: open key file: %w", EnvFile, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("%s: stat key file: %w", EnvFile, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: key file %s is not a regular file", EnvFile, path)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, Size+1))
+	if err != nil {
+		return nil, fmt.Errorf("%s: read key file: %w", EnvFile, err)
+	}
+	if len(raw) != Size {
+		return nil, fmt.Errorf("%s: key file must hold exactly %d raw bytes, got %s", EnvFile, Size, sizeDesc(len(raw)))
+	}
+	return NewMasterKey(raw)
+}
+
+func sizeDesc(n int) string {
+	if n > Size {
+		return fmt.Sprintf("more than %d", Size)
+	}
+	return fmt.Sprint(n)
+}
+
+func decodeBase64(encoded string) (*MasterKey, error) {
+	raw, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return nil, fmt.Errorf("%s is not valid standard Base64", EnvBase64)
+	}
+	if len(raw) != Size {
+		return nil, fmt.Errorf("%s must decode to exactly %d bytes, got %d", EnvBase64, Size, len(raw))
+	}
+	return NewMasterKey(raw)
+}
+
+// within reports whether path resolves inside dir, following symlinks where
+// the paths exist.
+func within(path, dir string) (bool, error) {
+	p, err := resolve(path)
+	if err != nil {
+		return false, err
+	}
+	d, err := resolve(dir)
+	if err != nil {
+		return false, err
+	}
+	rel, err := filepath.Rel(d, p)
+	if err != nil {
+		return false, fmt.Errorf("compare key file with data directory: %w", err)
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))), nil
+}
+
+func resolve(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", path, err)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if errors.Is(err, os.ErrNotExist) {
+		return abs, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", path, err)
+	}
+	return resolved, nil
+}
 
 // Box seals and opens AES-256-GCM blobs laid out as nonce || ciphertext.
 type Box struct {
 	gcm cipher.AEAD
 }
 
-// Load returns a Box for the key file at path. A missing key file is created
-// (0600, temp file + fsync + os.Link publish + directory fsync) unless required
-// is true, meaning encrypted data already depends on it; then Load fails instead
-// of minting a key that could never decrypt that data. An existing file must hold
-// exactly Size bytes. Before returning, Load fsyncs the key directory (the entry
-// may be visible but unsynced after a failed or concurrent creator); on creation
-// it also fsyncs the parent of each directory this attempt created. Pre-existing
-// ancestors are never opened.
-func Load(path string, required bool) (*Box, error) {
-	key, err := loadOrCreate(path, required, syncDir)
+// Box returns a Box keyed by HKDF-SHA-256(master, info=purpose).
+func (m *MasterKey) Box(purpose Purpose) (*Box, error) {
+	if m == nil {
+		return nil, errors.New("master key is required")
+	}
+	if purpose == "" {
+		return nil, errors.New("key purpose is required")
+	}
+	key, err := hkdf.Key(sha256.New, m.key[:], nil, string(purpose), Size)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("derive %s key: %w", purpose, err)
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -68,162 +206,4 @@ func (b *Box) Open(blob, aad []byte) ([]byte, error) {
 		return nil, ErrDecrypt
 	}
 	return plain, nil
-}
-
-// dirSyncer makes a directory's entries durable; it is a seam so tests can
-// observe ordering and inject failures.
-type dirSyncer func(dir string) error
-
-func loadOrCreate(path string, required bool, sync dirSyncer) ([]byte, error) {
-	name := filepath.Base(path)
-	info, err := os.Stat(path)
-	if err == nil {
-		key, err := readExisting(path, name, info)
-		if err != nil {
-			return nil, err
-		}
-		// The entry may be visible but unsynced (failed or concurrent creator).
-		// A retry cannot know which ancestors a prior attempt created, so it
-		// only re-establishes the key directory entry.
-		if err := syncKeyDirs(path, nil, sync); err != nil {
-			return nil, err
-		}
-		return key, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("stat key file %s: %w", name, err)
-	}
-	if required {
-		return nil, fmt.Errorf("key file %s is missing while encrypted secrets exist; restore the key file or delete the orphaned secrets", name)
-	}
-	return createWith(path, writeAndSync, sync)
-}
-
-func readExisting(path, name string, info os.FileInfo) ([]byte, error) {
-	if info.IsDir() {
-		return nil, fmt.Errorf("corrupt key file %s: path is a directory", name)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		log.Printf("warning: key file %s has mode %04o and is accessible to group/others; run: chmod 600 %s", name, info.Mode().Perm(), path)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read key file %s: %w", name, err)
-	}
-	if len(raw) != Size {
-		return nil, fmt.Errorf("corrupt key file %s: expected %d bytes, got %d", name, Size, len(raw))
-	}
-	return raw, nil
-}
-
-// keyWriter fills the temp key file; it is a seam so tests can inject write/sync failures.
-type keyWriter func(f *os.File, key []byte) error
-
-// createWith writes the key to a temp file beside path and publishes it with
-// os.Link, which fails if path already exists, then fsyncs the key directory and
-// the parents of directories it created. A failure after publication may leave
-// the complete key file behind but never returns the key.
-func createWith(path string, write keyWriter, sync dirSyncer) ([]byte, error) {
-	name := filepath.Base(path)
-	dir := filepath.Dir(path)
-	created, err := mkdirTracked(dir)
-	if err != nil {
-		return nil, fmt.Errorf("create key dir for %s: %w", name, err)
-	}
-	key := make([]byte, Size)
-	if _, err := rand.Read(key); err != nil {
-		return nil, fmt.Errorf("generate key %s: %w", name, err)
-	}
-	tmp, err := os.CreateTemp(dir, name+".tmp-*")
-	if err != nil {
-		return nil, fmt.Errorf("create temp file for %s: %w", name, err)
-	}
-	tmpPath := tmp.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-	if err := write(tmp, key); err != nil {
-		_ = tmp.Close()
-		return nil, err
-	}
-	if err := tmp.Close(); err != nil {
-		return nil, fmt.Errorf("close temp file for %s: %w", name, err)
-	}
-	if err := os.Link(tmpPath, path); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("key file %s was created concurrently: %w", name, err)
-		}
-		return nil, fmt.Errorf("publish key file %s: %w", name, err)
-	}
-	if err := syncKeyDirs(path, created, sync); err != nil {
-		return nil, err
-	}
-	return key, nil
-}
-
-// mkdirTracked creates dir and any missing ancestors with mode 0700 and returns
-// the absolute paths it found missing, leaf first. A directory raced into
-// existence by a concurrent creator still counts, since that creator may not
-// have synced its parent yet.
-func mkdirTracked(dir string) ([]string, error) {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return nil, err
-	}
-	var missing []string
-	for d := abs; ; d = filepath.Dir(d) {
-		_, err := os.Stat(d)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		missing = append(missing, d)
-		if filepath.Dir(d) == d {
-			break
-		}
-	}
-	if err := os.MkdirAll(abs, 0o700); err != nil {
-		return nil, err
-	}
-	return missing, nil
-}
-
-// syncKeyDirs fsyncs the key directory, then the parent of each created
-// directory (leaf first), stopping at the first pre-existing ancestor.
-func syncKeyDirs(path string, created []string, sync dirSyncer) error {
-	name := filepath.Base(path)
-	if err := sync(filepath.Dir(path)); err != nil {
-		return fmt.Errorf("sync key dir for %s: %w", name, err)
-	}
-	for _, d := range created {
-		if err := sync(filepath.Dir(d)); err != nil {
-			return fmt.Errorf("sync parent of created dir for %s: %w", name, err)
-		}
-	}
-	return nil
-}
-
-func syncDir(dir string) error {
-	f, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	return f.Close()
-}
-
-func writeAndSync(f *os.File, key []byte) error {
-	if err := f.Chmod(0o600); err != nil {
-		return fmt.Errorf("chmod key file: %w", err)
-	}
-	if _, err := f.Write(key); err != nil {
-		return fmt.Errorf("write key file: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync key file: %w", err)
-	}
-	return nil
 }

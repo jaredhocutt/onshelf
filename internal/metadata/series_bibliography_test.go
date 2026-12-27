@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"github.com/jduncan-rva/onshelf/internal/db"
 	"github.com/jduncan-rva/onshelf/internal/library"
 	"github.com/jduncan-rva/onshelf/internal/llm"
+	"github.com/jduncan-rva/onshelf/internal/secretkey"
 )
 
 func seriesFixture(t *testing.T, resolver *Resolver) (*Enricher, *sql.DB, string, string, string) {
@@ -221,11 +223,15 @@ func TestSeriesLLMProposalsRequireOpenLibraryVerification(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	e, conn, id, dir, _ := seriesFixture(t, NewResolver(Config{
+	e, conn, id, _, _ := seriesFixture(t, NewResolver(Config{
 		HardcoverURL: srv.URL + "/graphql", HardcoverToken: "test-token", OpenLibraryBase: srv.URL, HTTPClient: srv.Client(),
 	}))
 	ctx := context.Background()
-	settings, err := llm.NewStore(ctx, conn, dir)
+	masterKey, err := secretkey.NewMasterKey(bytes.Repeat([]byte{1}, secretkey.Size))
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := llm.NewStore(conn, masterKey)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -220,6 +220,7 @@ ONSHELF_ADDR=:8085 \
               <li><code>PORT</code> is used as <code>:&lt;PORT&gt;</code> when <code>ONSHELF_ADDR</code> is unset (the container image sets <code>PORT=8089</code>).</li>
               <li><code>ONSHELF_DATA_DIR</code> defaults to <code>./data</code>.</li>
               <li><code>ONSHELF_COOKIE_SECURE</code> defaults to <code>0</code>; set it to <code>1</code> once users reach OnShelf over HTTPS.</li>
+              <li><code>ONSHELF_TRUSTED_PROXIES</code> is optional and unset by default; see <a class="inline-link" href="#trusted-proxies">Trusted proxies</a>.</li>
             </ul>
             <p>Check that the server is up:</p>
             <pre class="code-block"><code>./onshelf healthcheck</code></pre>
@@ -411,6 +412,17 @@ tailscale serve --bg http://127.0.0.1:8089
 tailscale serve status</code></pre>
             <p>Enable MagicDNS and HTTPS certificates in your Tailscale admin console first, then open the printed <code>https://&lt;host&gt;.&lt;tailnet&gt;.ts.net</code> URL on your phone. Run <code>tailscale serve reset</code> to stop serving.</p>
 
+            <h3 id="trusted-proxies">Trusted proxies</h3>
+            <p>OnShelf throttles repeated failed sign-ins by client IP. It reads the client address from <code>X-Forwarded-For</code> only when the request arrives from a trusted proxy. Loopback is always trusted, so the reverse proxies above on the same machine need no configuration. Set <code>ONSHELF_TRUSTED_PROXIES</code> only when the proxy connects from another address, such as a proxy on another host or a platform load balancer:</p>
+            <pre class="code-block"><code># Comma-separated IPs or CIDRs of your proxy addresses
+ONSHELF_TRUSTED_PROXIES=10.0.0.5,172.18.0.1</code></pre>
+            <ul>
+              <li>Unset keeps loopback-only trust.</li>
+              <li>List only the addresses your proxy actually connects from. A broad range such as <code>10.0.0.0/8</code> lets any host in it spoof client IPs and bypass throttling.</li>
+              <li>An invalid value stops OnShelf at startup rather than being ignored.</li>
+            </ul>
+            <p>See <a class="inline-link" href="https://github.com/jduncan-rva/onshelf/blob/main/SECURITY.md">SECURITY.md</a> and <a class="inline-link" href="https://github.com/jduncan-rva/onshelf/blob/main/DESIGN.md">DESIGN.md</a> for the full behavior.</p>
+
             <h2 id="first-run">First-run setup</h2>
             <p>OnShelf starts with no accounts. The first visit shows a setup screen, and the first account you create becomes the admin. Open your HTTPS address (or <code>http://localhost:8089</code> / <code>http://localhost:8085</code> locally) and enter an email, display name, and password of at least 8 characters.</p>
             <p>To create the admin from the terminal instead, run the CLI against the same data directory:</p>
@@ -418,6 +430,20 @@ tailscale serve status</code></pre>
   --email you@example.com --name "Your Name" --role admin</code></pre>
             <p>In a container, run <code>docker exec -it onshelf /usr/local/bin/onshelf user create ...</code> (or <code>podman exec -it</code>) with the same flags. It prompts for the password (hidden, with confirmation) or reads the first line of piped standard input. The deprecated <code>--password</code> flag still works with a warning because CLI arguments appear in shell history and process listings.</p>
             <p>New data directories are created <code>0700</code> and export files <code>0600</code>. Keep your external master key file readable only by the account running OnShelf (<code>0600</code> or via container/systemd secrets). If you forget a password later, run <code>onshelf user set-password --email you@example.com</code> to reset it and revoke that user's sessions.</p>
+
+            <h2 id="audit-logs">Security audit logs</h2>
+            <p>OnShelf emits structured JSON security audit records to standard output with <code>"msg":"audit"</code> for authentication, account, API key, settings, and connector events (such as <code>auth.login</code>, <code>user.create</code>, <code>api_key.create</code>, <code>settings.llm.update</code>, and <code>audiobookshelf.link</code>). Records carry <code>time</code>, <code>level</code>, <code>event</code>, <code>outcome</code> (<code>success</code>, <code>failure</code>, or <code>throttled</code>), <code>actor_id</code>, <code>actor_role</code>, <code>target_id</code>, <code>client_ip</code>, and optional <code>reason</code> and <code>account_fingerprint</code> on failed logins. They never log passwords, hashes, session tokens, API keys, OIDC tokens, <code>Authorization</code> headers, encryption keys, or provider keys. See <a class="inline-link" href="https://github.com/jduncan-rva/onshelf/blob/main/SECURITY.md">SECURITY.md</a> for the full event list.</p>
+            <p>Filter audit lines with <code>jq</code> from whichever runtime you use:</p>
+            <pre class="code-block"><code># systemd or Podman Quadlet
+sudo journalctl -u onshelf.service -o cat | jq -R 'fromjson? | select(.msg == "audit")'
+
+# Docker or Podman container
+docker logs onshelf 2&gt;&amp;1 | jq -R 'fromjson? | select(.msg == "audit")'
+podman logs onshelf 2&gt;&amp;1 | jq -R 'fromjson? | select(.msg == "audit")'
+
+# PaaS log drain or saved JSONL export
+jq -R 'fromjson? | select(.msg == "audit")' &lt; onshelf.log</code></pre>
+            <p>In PaaS dashboards (Railway, Render, Fly.io) or external log drains, filter for JSON records where <code>msg</code> equals <code>"audit"</code> (and optionally <code>outcome != "success"</code> to spot failed or throttled sign-ins). Accurate <code>client_ip</code> values behind a reverse proxy or load balancer depend on configuring <a class="inline-link" href="#trusted-proxies"><code>ONSHELF_TRUSTED_PROXIES</code></a>; otherwise OnShelf records the proxy peer IP instead of walking <code>X-Forwarded-For</code>.</p>
 
             <h2 id="upgrades">Upgrades</h2>
             <p>Database migrations run automatically on startup. Every upgrade follows three steps:</p>

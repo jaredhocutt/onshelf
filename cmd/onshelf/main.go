@@ -25,6 +25,7 @@ import (
 	"github.com/jduncan-rva/onshelf/internal/llm"
 	"github.com/jduncan-rva/onshelf/internal/metadata"
 	"github.com/jduncan-rva/onshelf/internal/openwarnings"
+	"github.com/jduncan-rva/onshelf/internal/secretkey"
 	"github.com/jduncan-rva/onshelf/internal/version"
 )
 
@@ -93,7 +94,25 @@ func openStores() (dataDir string, conn *sql.DB, authStore *auth.Store, libStore
 	return dataDir, conn, authStore, libStore, resolver, func() { _ = conn.Close() }
 }
 
+// loadMasterKey validates the master key source from the environment. serve
+// calls it before touching the data directory, the database, or the network.
+func loadMasterKey(getenv func(string) string) (*secretkey.MasterKey, error) {
+	dataDir := getenv("ONSHELF_DATA_DIR")
+	if dataDir == "" {
+		dataDir = "./data"
+	}
+	return secretkey.LoadMasterKey(getenv, dataDir)
+}
+
 func runServe() {
+	masterKey, err := loadMasterKey(os.Getenv)
+	if err != nil {
+		log.Fatalf("load master key: %v", err)
+	}
+	trustedProxies, err := api.ParseTrustedProxies(os.Getenv("ONSHELF_TRUSTED_PROXIES"))
+	if err != nil {
+		log.Fatalf("configure ONSHELF_TRUSTED_PROXIES: %v", err)
+	}
 	addr := resolveListenAddr(os.Getenv)
 	cookieSecure := os.Getenv("ONSHELF_COOKIE_SECURE") == "1"
 	sso, err := ssoProviderFromEnv(os.Getenv)
@@ -129,7 +148,7 @@ func runServe() {
 	absSvc, err := audiobookshelf.NewService(audiobookshelf.Config{
 		DB:             conn,
 		Library:        libStore,
-		DataDir:        dataDir,
+		MasterKey:      masterKey,
 		AllowedURLsEnv: os.Getenv("ONSHELF_AUDIOBOOKSHELF_URLS"),
 		OnWorksSynced:  enricher.Notify,
 	})
@@ -138,19 +157,20 @@ func runServe() {
 		log.Fatalf("init audiobookshelf connector: %v", err)
 	}
 
-	llmStore, err := llm.NewStore(context.Background(), conn, dataDir)
+	llmStore, err := llm.NewStore(conn, masterKey)
 	if err != nil {
 		closeDB()
 		log.Fatalf("init llm settings: %v", err)
 	}
 
-	embeddingStore, err := llm.NewEmbeddingStore(context.Background(), conn, dataDir)
+	embeddingStore, err := llm.NewEmbeddingStore(conn, masterKey)
 	if err != nil {
 		closeDB()
 		log.Fatalf("init embedding settings: %v", err)
 	}
-	rerankerStore, err := llm.NewRerankerStore(context.Background(), conn, dataDir)
+	rerankerStore, err := llm.NewRerankerStore(conn, masterKey)
 	if err != nil {
+		closeDB()
 		log.Fatalf("init reranker settings: %v", err)
 	}
 	embeddingIndexer := llm.NewEmbeddingIndexer(libStore, embeddingStore)
@@ -192,6 +212,7 @@ func runServe() {
 		Reranker:         rerankerStore,
 		EmbeddingIndexer: embeddingIndexer,
 		CookieSecure:     cookieSecure,
+		TrustedProxies:   trustedProxies,
 		SSO:              sso,
 		DiscoverNotify:   discoverWorker.Notify,
 		ReleaseChecker:   version.NewReleaseChecker(),

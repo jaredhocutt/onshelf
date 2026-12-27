@@ -71,7 +71,7 @@ func TestHybridSearchRESTAndMCP(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
-	embeddings, err := llm.NewEmbeddingStore(ctx, conn, dir)
+	embeddings, err := llm.NewEmbeddingStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}

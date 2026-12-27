@@ -6,14 +6,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/jduncan-rva/onshelf/internal/secretkey"
 )
-
-const KeyFileName = "audiobookshelf.key"
 
 var (
 	ErrNotLinked     = errors.New("audiobookshelf account is not linked")
@@ -59,20 +55,14 @@ type CredentialStore struct {
 	now func() time.Time
 }
 
-// NewCredentialStore loads or initializes the 32-byte AES-256-GCM key in dataDir.
-// It fails explicitly if saved credentials exist when the key file is missing or corrupt.
-func NewCredentialStore(ctx context.Context, conn *sql.DB, dataDir string) (*CredentialStore, error) {
+// NewCredentialStore derives the Audiobookshelf token key from the master key.
+// Stored tokens are only decrypted on use, so tokens sealed under a different
+// key fail per user with ErrDecrypt until the user saves a new token.
+func NewCredentialStore(conn *sql.DB, masterKey *secretkey.MasterKey) (*CredentialStore, error) {
 	if conn == nil {
 		return nil, fmt.Errorf("audiobookshelf credential store: nil database")
 	}
-	if strings.TrimSpace(dataDir) == "" {
-		return nil, fmt.Errorf("audiobookshelf credential store: data directory is required")
-	}
-	var savedCount int
-	if err := conn.QueryRowContext(ctx, `SELECT COUNT(1) FROM audiobookshelf_connections`).Scan(&savedCount); err != nil {
-		return nil, fmt.Errorf("count audiobookshelf connections: %w", err)
-	}
-	box, err := secretkey.Load(filepath.Join(dataDir, KeyFileName), savedCount > 0)
+	box, err := masterKey.Box(secretkey.PurposeAudiobookshelf)
 	if err != nil {
 		return nil, fmt.Errorf("audiobookshelf credentials: %w", err)
 	}

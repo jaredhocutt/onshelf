@@ -1,10 +1,8 @@
 package llm
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,7 +10,7 @@ import (
 	"github.com/jduncan-rva/onshelf/internal/db"
 )
 
-func TestRerankerStoreKeyKeepClearAndMissingKeyFile(t *testing.T) {
+func TestRerankerStoreKeyKeepClearAndMissingMasterKey(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -21,7 +19,7 @@ func TestRerankerStoreKeyKeepClearAndMissingKeyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	store, err := NewRerankerStore(ctx, conn, dir)
+	store, err := NewRerankerStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,8 +43,8 @@ func TestRerankerStoreKeyKeepClearAndMissingKeyFile(t *testing.T) {
 	if _, err := store.Save(ctx, RerankerUpdate{BaseURL: "https://rr.example.test", ModelID: "m", APIKey: ptr(secret)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewRerankerStore(ctx, conn, t.TempDir()); err == nil || !strings.Contains(err.Error(), "reranker settings") {
-		t.Fatalf("missing key file must fail store init, got %v", err)
+	if _, err := NewRerankerStore(conn, nil); err == nil || !strings.Contains(err.Error(), "reranker settings") {
+		t.Fatalf("missing master key must fail store init, got %v", err)
 	}
 	for name, badURL := range map[string]string{
 		"backslash":       `http://rr.example.test\v1`,
@@ -74,7 +72,7 @@ func TestRerankerStoreDecryptMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	store, err := NewRerankerStore(ctx, conn, dir)
+	store, err := NewRerankerStore(conn, testMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,11 +80,7 @@ func TestRerankerStoreDecryptMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	otherDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(otherDir, RerankerKeyFileName), bytes.Repeat([]byte{9}, 32), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	foreign, err := NewRerankerStore(ctx, conn, otherDir)
+	foreign, err := NewRerankerStore(conn, otherMasterKey(t))
 	if err != nil {
 		t.Fatal(err)
 	}
