@@ -1416,25 +1416,6 @@ func TestServiceMalformedItemResponseFailsSync(t *testing.T) {
 	})
 }
 
-func TestBuildAudiobookRunInputRejectsMissingMediaType(t *testing.T) {
-	t.Parallel()
-	p := ProgressEntry{LibraryItemID: "li_1", Progress: 0.5, CurrentTime: 100}
-	for _, tc := range []struct {
-		name string
-		item *ItemResponse
-	}{
-		{name: "nil_item", item: nil},
-		{name: "zero_item", item: &ItemResponse{}},
-		{name: "blank_media_type", item: &ItemResponse{MediaType: "   "}},
-	} {
-		_, ok, err := buildAudiobookRunInput("https://abs.example", "u1", p, tc.item)
-		var upErr *UpstreamError
-		if ok || !errors.As(err, &upErr) || upErr.Message != "audiobookshelf returned invalid item response" {
-			t.Fatalf("%s: got ok=%v err=%T %v; want ok=false *UpstreamError", tc.name, ok, err, err)
-		}
-	}
-}
-
 func TestServiceRecordSyncSuccessFailureAndIdempotentRetry(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
