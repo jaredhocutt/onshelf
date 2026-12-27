@@ -40,9 +40,18 @@ It ships as one static, zero-CGO Go binary with an embedded Svelte 5 web app, a 
 Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/jduncan-rva/onshelf` on every release:
 
 ```bash
-docker run --rm -p 127.0.0.1:8089:8089 -v onshelf-data:/data ghcr.io/jduncan-rva/onshelf:latest
+openssl rand -out onshelf-master.key 32 && chmod 600 onshelf-master.key
+docker run --rm -p 127.0.0.1:8089:8089 \
+  -v onshelf-data:/data \
+  -v "$PWD/onshelf-master.key:/run/secrets/onshelf-master-key:ro" \
+  -e ONSHELF_MASTER_KEY_FILE=/run/secrets/onshelf-master-key \
+  ghcr.io/jduncan-rva/onshelf:latest
 # or with Podman:
-podman run --rm -p 127.0.0.1:8089:8089 -v onshelf-data:/data ghcr.io/jduncan-rva/onshelf:latest
+podman run --rm -p 127.0.0.1:8089:8089 \
+  -v onshelf-data:/data \
+  -v "$PWD/onshelf-master.key:/run/secrets/onshelf-master-key:ro" \
+  -e ONSHELF_MASTER_KEY_FILE=/run/secrets/onshelf-master-key \
+  ghcr.io/jduncan-rva/onshelf:latest
 ```
 
 Open <http://localhost:8089> and create the first admin account. For persistent deployments, see the ready-to-use templates in [`deploy/examples/`](deploy/examples/) (`compose.yaml`, `onshelf.container`, `onshelf.service`, `.env.example`, `fly.toml`, `render.yaml`, `railway.json`).
@@ -54,10 +63,11 @@ Download static `CGO_ENABLED=0` binaries for Linux, macOS, and Windows from [Git
 ```bash
 git clone https://github.com/jduncan-rva/onshelf.git
 cd onshelf
+export ONSHELF_MASTER_KEY_BASE64="$(openssl rand -base64 32)"
 make run
 ```
 
-Open <http://localhost:8085>. Data is stored in `./data` by default; set `ONSHELF_DATA_DIR` and `ONSHELF_ADDR` (or `PORT`) to change that.
+Open <http://localhost:8085>. Data is stored in `./data` by default; set `ONSHELF_DATA_DIR` and `ONSHELF_ADDR` (or `PORT`) to change that. `onshelf serve` requires exactly one of `ONSHELF_MASTER_KEY_FILE` (32 raw bytes outside the data directory) or `ONSHELF_MASTER_KEY_BASE64` (standard Base64 of 32 bytes).
 
 For a production Podman Quadlet host, keep host-local secrets and overrides in `/etc/onshelf/onshelf.env`, a root-owned file with mode `0600`; see [self-hosting](https://onshelf.cc/docs/self-hosting/#host-overrides) and [cloud hosting](https://onshelf.cc/docs/cloud-hosting/) for deployment guides.
 
@@ -69,7 +79,9 @@ Configuration is entirely through environment variables. The most common ones:
 | --- | --- | --- |
 | `ONSHELF_ADDR` | `:8085` | HTTP listen address |
 | `PORT` | unset (`8089` in container) | Listen-port fallback when `ONSHELF_ADDR` is unset |
-| `ONSHELF_DATA_DIR` | `./data` | Database, encryption keys and cover cache |
+| `ONSHELF_DATA_DIR` | `./data` | Database and cover cache |
+| `ONSHELF_MASTER_KEY_FILE` | unset | Path to 32 raw bytes outside `ONSHELF_DATA_DIR` (mutually exclusive with `ONSHELF_MASTER_KEY_BASE64`; one required for `serve`) |
+| `ONSHELF_MASTER_KEY_BASE64` | unset | Standard Base64 encoding of 32 bytes (mutually exclusive with `ONSHELF_MASTER_KEY_FILE`; one required for `serve`) |
 | `ONSHELF_COOKIE_SECURE` | `0` | Set to `1` when served over HTTPS |
 | `ONSHELF_DISABLE_ENRICHMENT` | `0` | Set to `1` to turn off outbound metadata lookups |
 

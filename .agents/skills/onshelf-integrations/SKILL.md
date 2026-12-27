@@ -25,7 +25,7 @@ description: Modify OnShelf external integrations, importers, or SSO: metadata e
 
 ## Audiobookshelf Sync (`internal/audiobookshelf/`, `internal/library/audiobookshelf.go`, `internal/api/audiobookshelf.go`)
 
-- Encrypt per-user tokens at rest with AES-256-GCM (`<data_dir>/audiobookshelf.key`); fail explicitly if saved connections exist while the key is missing or corrupt.
+- Encrypt per-user tokens at rest with AES-256-GCM using the domain-separated Audiobookshelf key derived from the single external 32-byte master key (`ONSHELF_MASTER_KEY_FILE` or `ONSHELF_MASTER_KEY_BASE64`, mutually exclusive; required for `onshelf serve`). Never create or read `<data_dir>/*.key` files; fail startup loudly on invalid, missing, conflicting, or in-data-dir key configuration without logging key material.
 - Never return plaintext or ciphertext tokens in API responses or logs; wrap client-facing errors via `SafeError`.
 - Enforce configured server URL allowlists and safe outbound HTTP bounds. Keep polling idempotent via deterministic `source='audiobookshelf'` `source_key` values; upstream outages or auth errors must fail cleanly without erasing prior reading history.
 

@@ -134,12 +134,12 @@
             </ul>
             <p>Regardless of how you run the container or binary, OnShelf refuses outbound Audiobookshelf requests to any URL not on this allowlist. Plain <code>http://</code> is fine on a trusted LAN; prefer <code>https://</code> whenever traffic crosses an untrusted network.</p>
 
-            <h3 class="subsection-heading" id="key-file">Protecting the encryption key</h3>
-            <p>Tokens are encrypted with AES-256-GCM under a 32-byte key stored at <code>$ONSHELF_DATA_DIR/audiobookshelf.key</code> (file mode <code>0600</code>). Each token is bound to its owner's user ID, so a ciphertext cannot be moved to another account.</p>
+            <h3 class="subsection-heading" id="key-file">Protecting the master encryption key</h3>
+            <p>Tokens are encrypted with AES-256-GCM using a domain-separated key derived from the single externally provisioned 32-byte master key (<code>ONSHELF_MASTER_KEY_FILE</code> or <code>ONSHELF_MASTER_KEY_BASE64</code>). Each token is bound to its owner's user ID, so a ciphertext cannot be moved to another account.</p>
             <ul>
-              <li>Restrict access to <code>$ONSHELF_DATA_DIR</code>.</li>
-              <li>Back up <code>audiobookshelf.key</code> separately from <code>onshelf.db</code>. Without the key, saved tokens cannot be decrypted.</li>
-              <li>If saved credentials exist and the key file is missing or corrupt, OnShelf fails at startup instead of generating a new key. A decrypt failure on a request returns <code>502</code> and asks the member to save a new token.</li>
+              <li>Store the master key outside <code>$ONSHELF_DATA_DIR</code> and back it up separately from <code>onshelf.db</code>.</li>
+              <li>If the master key is missing, both sources are set, or the configured source is invalid or inside the data directory, <code>onshelf serve</code> refuses to start without logging key material.</li>
+              <li>If a valid 32-byte master key does not match the key used to seal a saved token, startup succeeds and decrypting that token fails at runtime (<code>502</code>), asking the member to save a new token.</li>
             </ul>
 
             <h2 class="section-heading" id="search-links">Household External Search Links</h2>

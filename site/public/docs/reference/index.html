@@ -94,13 +94,15 @@
           </header>
           <article class="prose" id="content">
             <h2 id="environment-variables">Environment variables</h2>
-            <p>OnShelf reads its configuration from the environment when the process starts. Every variable is optional; unset variables use the default shown. Boolean switches are strict: only the literal value <code>1</code> turns them on.</p>
+            <p>OnShelf reads its configuration from the environment when the process starts. <code>onshelf serve</code> requires exactly one master-key source (<code>ONSHELF_MASTER_KEY_FILE</code> or <code>ONSHELF_MASTER_KEY_BASE64</code>); every other variable is optional and uses the default shown. Boolean switches are strict: only the literal value <code>1</code> turns them on.</p>
             <table>
               <thead>
                 <tr><th scope="col">Variable</th><th scope="col">Default</th><th scope="col">Purpose</th></tr>
               </thead>
               <tbody>
-                <tr><td><code>ONSHELF_DATA_DIR</code></td><td><code>./data</code></td><td>Directory holding <code>onshelf.db</code>, the <code>covers/</code> cache and the encryption key files. Used by every subcommand, so CLI commands must see the same value as the server.</td></tr>
+                <tr><td><code>ONSHELF_DATA_DIR</code></td><td><code>./data</code></td><td>Directory holding <code>onshelf.db</code> and the <code>covers/</code> cache. Used by every subcommand, so CLI commands must see the same value as the server.</td></tr>
+                <tr><td><code>ONSHELF_MASTER_KEY_FILE</code></td><td>unset (required alternative)</td><td>Path to a file containing exactly 32 raw bytes, located outside <code>ONSHELF_DATA_DIR</code>. Required for <code>onshelf serve</code> unless <code>ONSHELF_MASTER_KEY_BASE64</code> is set; setting both stops <code>serve</code> at startup. Not required by offline CLI subcommands.</td></tr>
+                <tr><td><code>ONSHELF_MASTER_KEY_BASE64</code></td><td>unset (required alternative)</td><td>Standard Base64 encoding of exactly 32 bytes. Required for <code>onshelf serve</code> unless <code>ONSHELF_MASTER_KEY_FILE</code> is set; setting both stops <code>serve</code> at startup. Not required by offline CLI subcommands.</td></tr>
                 <tr><td><code>ONSHELF_ADDR</code></td><td><code>:8085</code></td><td>Listen address for <code>onshelf serve</code>, in Go <code>host:port</code> form. Overrides <code>PORT</code> when both are set.</td></tr>
                 <tr><td><code>PORT</code></td><td>unset (<code>8089</code> in container)</td><td>Fallback listen port (bound as <code>:&lt;PORT&gt;</code>) when <code>ONSHELF_ADDR</code> is unset or blank.</td></tr>
                 <tr><td><code>ONSHELF_COOKIE_SECURE</code></td><td>off</td><td>Set to <code>1</code> to mark the session cookie <code>Secure</code> and to declare an HTTPS deployment. When set, OnShelf sends <code>Strict-Transport-Security: max-age=31536000</code> for requests the proxy forwards with <code>X-Forwarded-Proto: https</code>. Enable it whenever OnShelf is served over HTTPS.</td></tr>
@@ -134,7 +136,7 @@
             </table>
 
             <h2 id="cli">Command-line reference</h2>
-            <p>The <code>onshelf</code> binary is a single executable. Running it with no subcommand is the same as <code>onshelf serve</code>. Every subcommand except <code>version</code> opens the database in <code>ONSHELF_DATA_DIR</code>, so run them as the same user and with the same environment as the server. Commands that take <code>--user</code> match the account by email, ignoring case.</p>
+            <p>The <code>onshelf</code> binary is a single executable. Running it with no subcommand is the same as <code>onshelf serve</code>. Every subcommand except <code>version</code> opens the database in <code>ONSHELF_DATA_DIR</code>, so run them as the same user and with the same environment as the server. Only <code>serve</code> requires the master key; offline utilities (<code>healthcheck</code>, <code>version</code>, <code>backup</code>, <code>check</code>, <code>import</code>, <code>export</code>, <code>user</code>) do not. Commands that take <code>--user</code> match the account by email, ignoring case.</p>
 
             <h3 id="cmd-serve">serve</h3>
             <pre><code>onshelf serve</code></pre>
@@ -146,7 +148,7 @@
 
             <h3 id="cmd-backup">backup</h3>
             <pre><code>onshelf backup [--output &lt;path&gt;] [&lt;path&gt;]</code></pre>
-            <p>Takes a hot, WAL-consistent SQLite snapshot of <code>$ONSHELF_DATA_DIR/onshelf.db</code> via <code>VACUUM INTO</code> with mode <code>0600</code>. Does not copy <code>*.key</code> files; back those up separately. Refuses missing source databases and existing destination files.</p>
+            <p>Takes a hot, WAL-consistent SQLite snapshot of <code>$ONSHELF_DATA_DIR/onshelf.db</code> via <code>VACUUM INTO</code> with mode <code>0600</code>. Does not copy the external master key; keep database and master-key backups separate. Refuses missing source databases and existing destination files.</p>
 
             <h3 id="cmd-check">check</h3>
             <pre><code>onshelf check [--user email] &lt;isbn-or-title&gt;</code></pre>
@@ -212,7 +214,7 @@ onshelf export json --user email [--output path]</code></pre>
             <p>API keys start with <code>onshelf_</code> and are shown once when created. Only a SHA-256 hash is stored, so a lost key cannot be recovered, only revoked and replaced. A key acts as the user who created it and can see only what that user can see.</p>
 
             <h3 id="security-encrypted">Encrypted credentials</h3>
-            <p>Secrets that OnShelf must be able to reuse, such as Audiobookshelf credentials and AI provider keys, are sealed with AES-256-GCM. The random 32-byte key files live in <code>ONSHELF_DATA_DIR</code> (for example <code>audiobookshelf.key</code> and <code>llm.key</code>) and are created on first use. Keep the data directory private, back up the key files separately from database backups so a leaked database copy cannot decrypt stored credentials, and treat both as sensitive. Without a key file its stored credentials cannot be decrypted and must be entered again.</p>
+            <p>Secrets that OnShelf must be able to reuse, such as Audiobookshelf credentials and AI provider keys, are sealed with AES-256-GCM using separate, domain-separated keys derived from a single externally provisioned 32-byte master key (<code>ONSHELF_MASTER_KEY_FILE</code> or <code>ONSHELF_MASTER_KEY_BASE64</code>). Keep the master key outside <code>ONSHELF_DATA_DIR</code> and back it up separately from database backups so a leaked database copy cannot decrypt stored credentials. OnShelf stops at startup—without printing key material—if the master key is missing, both sources are set, or the configured source is unreadable, malformed, wrong length, or inside the data directory. A valid 32-byte key that does not match existing ciphertext starts normally and fails at runtime when those credentials are decrypted; re-save them in Settings to seal them under the active key. Legacy <code>/data/*.key</code> files are no longer used or migrated.</p>
 
             <h3 id="security-privacy">Household privacy</h3>
             <ul>
