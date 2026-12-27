@@ -437,13 +437,22 @@ func addImportedCopy(ctx context.Context, store *library.Store, userID string, d
 	if format == "unknown" || format == "" {
 		format = "paperback"
 	}
-	if editionID == "" && len(detail.Editions) > 0 {
-		editionID = detail.Editions[0].ID
+	if editionID == "" {
+		editionID = fallbackCopyEditionID(detail.Editions, format)
 	}
 	_, added, err := store.EnsureOwnedCopies(ctx, userID, detail.ID, in.ownedMin, library.CopyInput{
 		EditionID: editionID, Format: format, AcquiredAt: in.acquiredAt, Source: source,
 	})
 	return added, err
+}
+
+func fallbackCopyEditionID(editions []library.Edition, format string) string {
+	for _, ed := range editions {
+		if format == "audiobook" || ed.Format != "audiobook" {
+			return ed.ID
+		}
+	}
+	return ""
 }
 
 func addImportedRuns(ctx context.Context, store *library.Store, userID string, detail *library.WorkDetail, source string, in importRow, sum *Summary, report func(string, error)) error {

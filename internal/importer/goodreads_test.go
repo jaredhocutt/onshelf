@@ -1031,3 +1031,116 @@ func TestGoodreadsImportSeriesSuffix(t *testing.T) {
 		t.Fatalf("locked cleared book3 overwritten: %+v err=%v", after3, err)
 	}
 }
+
+func TestGoodreadsImportAudiobookOnlyWork(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	seedAudiobook := func(t *testing.T, conn *sql.DB, store *library.Store, userID, title, author, asin string) (string, string) {
+		t.Helper()
+		res, err := store.CommitWork(ctx, userID, library.CreateWorkInput{
+			Title: title, Authors: []string{author}, ASIN: asin, Format: "audiobook",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE editions SET duration_seconds = 54000 WHERE id = ?`, res.EditionID); err != nil {
+			t.Fatal(err)
+		}
+		return res.WorkID, res.EditionID
+	}
+
+	t.Run("paperback_creates_print_edition_and_allows_page_edits", func(t *testing.T) {
+		t.Parallel()
+		conn, store, userID := importFixture(t)
+		workID, audioEdID := seedAudiobook(t, conn, store, userID, "Project Hail Mary", "Andy Weir", "B08G9PRS1K")
+
+		data := goodreadsCSV(t, map[string]string{
+			"Title": "Project Hail Mary", "Author": "Andy Weir", "Binding": "Paperback",
+			"Number of Pages": "496", "Exclusive Shelf": "read", "Owned Copies": "1",
+		})
+		for i := range 2 {
+			sum, err := ImportGoodreadsCSV(ctx, store, userID, strings.NewReader(data))
+			if err != nil || len(sum.Errors) != 0 || sum.WorksCreated != 0 || sum.WorksUpdated != 1 || sum.CopiesAdded != 1-i {
+				t.Fatalf("import %d = %+v, err=%v", i, sum, err)
+			}
+		}
+
+		detail, err := store.GetWork(ctx, userID, workID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(detail.Editions) != 2 {
+			t.Fatalf("editions len = %d, want 2: %+v", len(detail.Editions), detail.Editions)
+		}
+		var audioEd, printEd *library.Edition
+		for i := range detail.Editions {
+			if detail.Editions[i].ID == audioEdID {
+				audioEd = &detail.Editions[i]
+			} else {
+				printEd = &detail.Editions[i]
+			}
+		}
+		if audioEd == nil || audioEd.PageCount != nil {
+			t.Fatalf("audiobook edition = %+v, want page_count nil", audioEd)
+		}
+		if printEd == nil || printEd.Format != "paperback" || printEd.PageCount == nil || *printEd.PageCount != 496 {
+			t.Fatalf("print edition = %+v, want paperback 496 pages", printEd)
+		}
+		if len(detail.Copies) != 1 || detail.Copies[0].Format != "paperback" || detail.Copies[0].EditionID != printEd.ID {
+			t.Fatalf("copies = %+v, want paperback bound to print edition %s", detail.Copies, printEd.ID)
+		}
+		if detail.PageCount == nil || *detail.PageCount != 496 {
+			t.Fatalf("GetWork PageCount = %v, want 496", detail.PageCount)
+		}
+
+		edited := 498
+		updated, err := store.UpdateWork(ctx, userID, workID, library.UpdateWorkInput{PageCount: &edited})
+		if err != nil || updated.PageCount == nil || *updated.PageCount != 498 {
+			t.Fatalf("UpdateWork PageCount = %+v, err=%v", updated, err)
+		}
+	})
+
+	t.Run("audible_audio_binds_to_existing_audiobook_edition", func(t *testing.T) {
+		t.Parallel()
+		conn, store, userID := importFixture(t)
+		workID, audioEdID := seedAudiobook(t, conn, store, userID, "Dungeon Crawler Carl", "Matt Dinniman", "B08V8B2CGV")
+
+		data := goodreadsCSV(t, map[string]string{
+			"Title": "Dungeon Crawler Carl", "Author": "Matt Dinniman", "Binding": "Audible Audio",
+			"Exclusive Shelf": "read", "Owned Copies": "1",
+		})
+		for i := range 2 {
+			sum, err := ImportGoodreadsCSV(ctx, store, userID, strings.NewReader(data))
+			if err != nil || len(sum.Errors) != 0 || sum.WorksCreated != 0 || sum.WorksUpdated != 1 || sum.CopiesAdded != 1-i {
+				t.Fatalf("import %d = %+v, err=%v", i, sum, err)
+			}
+		}
+
+		detail, err := store.GetWork(ctx, userID, workID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(detail.Editions) != 1 || detail.Editions[0].ID != audioEdID {
+			t.Fatalf("editions = %+v, want single existing audio edition %s", detail.Editions, audioEdID)
+		}
+		if len(detail.Copies) != 1 || detail.Copies[0].Format != "audiobook" || detail.Copies[0].EditionID != audioEdID {
+			t.Fatalf("copies = %+v, want audiobook bound to %s", detail.Copies, audioEdID)
+		}
+	})
+
+	t.Run("fallback_copy_edition_skips_audiobook_for_non_audiobook_copy", func(t *testing.T) {
+		t.Parallel()
+		audio := library.Edition{ID: "ed-audio", Format: "audiobook"}
+		paper := library.Edition{ID: "ed-paper", Format: "paperback"}
+		if got := fallbackCopyEditionID([]library.Edition{audio}, "paperback"); got != "" {
+			t.Fatalf("audio-only paperback fallback = %q, want empty", got)
+		}
+		if got := fallbackCopyEditionID([]library.Edition{audio, paper}, "paperback"); got != paper.ID {
+			t.Fatalf("mixed paperback fallback = %q, want %s", got, paper.ID)
+		}
+		if got := fallbackCopyEditionID([]library.Edition{audio, paper}, "audiobook"); got != audio.ID {
+			t.Fatalf("mixed audiobook fallback = %q, want %s", got, audio.ID)
+		}
+	})
+}
