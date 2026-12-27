@@ -49,8 +49,9 @@ var (
 
 // Config configures the OpenWarnings service.
 type Config struct {
-	DB      *sql.DB
-	DataDir string
+	DB         *sql.DB
+	StateStore StateStore
+	DataDir    string
 	// BaseURL overrides DefaultBaseURL (ONSHELF_OPENWARNINGS_BASE_URL) for self-hosted mirrors.
 	BaseURL string
 	// ContributeURL overrides the manifest's contribute_url (ONSHELF_OPENWARNINGS_CONTRIBUTE_URL).
@@ -101,7 +102,7 @@ type syncCall struct {
 
 // Service owns the active dataset, the sync state row and the weekly background check.
 type Service struct {
-	db         *sql.DB
+	state      StateStore
 	releases   string
 	fetch      *fetcher
 	disabled   bool
@@ -126,7 +127,7 @@ type Service struct {
 // NewService validates the configuration and loads any installed dataset read-only. It makes no
 // network calls; a dataset that fails to load is logged, cleared and replaced by the embedded taxonomy.
 func NewService(ctx context.Context, cfg Config) (*Service, error) {
-	if cfg.DB == nil || cfg.DataDir == "" {
+	if (cfg.DB == nil && cfg.StateStore == nil) || cfg.DataDir == "" {
 		return nil, errors.New("openwarnings: DB and DataDir are required")
 	}
 	custom := cfg.BaseURL != "" && cfg.BaseURL != DefaultBaseURL
@@ -153,9 +154,12 @@ func NewService(ctx context.Context, cfg Config) (*Service, error) {
 	if err := os.MkdirAll(releases, 0o700); err != nil {
 		return nil, fmt.Errorf("openwarnings: create releases dir: %w", err)
 	}
+	if cfg.StateStore == nil {
+		cfg.StateStore = &sqliteStateStore{db: cfg.DB}
+	}
 	svcCtx, cancel := context.WithCancel(context.Background())
 	s := &Service{
-		db: cfg.DB, releases: releases, disabled: cfg.Disabled, custom: custom, contribute: contribute,
+		state: cfg.StateStore, releases: releases, disabled: cfg.Disabled, custom: custom, contribute: contribute,
 		fetch: &fetcher{base: base, client: newHTTPClient(base, custom, override)},
 		wake:  make(chan struct{}, 1), ctx: svcCtx, cancel: cancel,
 	}
@@ -167,17 +171,17 @@ func NewService(ctx context.Context, cfg Config) (*Service, error) {
 }
 
 func (s *Service) loadInstalled(ctx context.Context) error {
-	r, err := s.loadRow(ctx)
+	r, err := s.state.Load(ctx)
 	if err != nil {
 		return err
 	}
-	if r.activeDir == "" {
+	if r.ActiveDir == "" {
 		return nil
 	}
-	ds, err := s.openRelease(r.activeDir, r.version, r.taxonomyVersion)
+	ds, err := s.openRelease(r.ActiveDir, r.Version, r.TaxonomyVersion)
 	if err != nil {
-		log.Printf("openwarnings: installed dataset %s unusable, using embedded taxonomy: %v", r.activeDir, err)
-		return s.clearInstalled(ctx, "installed dataset failed to load: "+err.Error())
+		log.Printf("openwarnings: installed dataset %s unusable, using embedded taxonomy: %v", r.ActiveDir, err)
+		return s.state.ClearInstalled(ctx, "installed dataset failed to load: "+err.Error())
 	}
 	s.active = ds
 	return nil
@@ -236,17 +240,17 @@ func (s *Service) loop() {
 // maybeSync runs a background check when sync is enabled and the last check is stale.
 func (s *Service) maybeSync() {
 	ctx, cancel := context.WithTimeout(s.ctx, dbTimeout)
-	r, err := s.loadRow(ctx)
+	r, err := s.state.Load(ctx)
 	cancel()
 	if err != nil {
 		log.Printf("openwarnings: load sync state: %v", err)
 		return
 	}
 	wait := checkInterval
-	if r.lastError != "" {
+	if r.LastError != "" {
 		wait = retryInterval
 	}
-	if !r.enabled || (r.lastCheckedAt > 0 && time.Since(time.UnixMilli(r.lastCheckedAt)) < wait) {
+	if !r.Enabled || (r.LastCheckedAt > 0 && time.Since(time.UnixMilli(r.LastCheckedAt)) < wait) {
 		return
 	}
 	<-s.startSync().done
@@ -316,7 +320,7 @@ func (s *Service) sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	r, err := s.loadRow(ctx)
+	r, err := s.state.Load(ctx)
 	if err != nil {
 		return err
 	}
@@ -327,22 +331,22 @@ func (s *Service) sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := s.recordInstalled(ctx, m, ds.dir); err != nil {
+	if err := s.state.RecordInstalled(ctx, m, ds.dir); err != nil {
 		return errors.Join(err, ds.db.Close(), os.RemoveAll(filepath.Join(s.releases, ds.dir)))
 	}
 	s.swap(ds)
 	return nil
 }
 
-func (s *Service) isCurrent(r row, m *Manifest) bool {
+func (s *Service) isCurrent(r State, m *Manifest) bool {
 	s.mu.RLock()
-	loaded := s.active != nil && s.active.dir == r.activeDir
+	loaded := s.active != nil && s.active.dir == r.ActiveDir
 	s.mu.RUnlock()
 	gz, _ := m.artifact(artifactSQLiteGz)
 	tax, _ := m.artifact(artifactTaxonomy)
 	notice, _ := m.artifact(artifactNotice)
-	return loaded && r.version == m.Version && r.sqliteSHA == gz.SHA256 &&
-		r.taxonomySHA == tax.SHA256 && r.noticeSHA == notice.SHA256
+	return loaded && r.Version == m.Version && r.SQLiteSHA == gz.SHA256 &&
+		r.TaxonomySHA == tax.SHA256 && r.NoticeSHA == notice.SHA256
 }
 
 // install downloads and verifies every artifact into a staging directory, then renames it into
@@ -560,9 +564,8 @@ func (s *Service) WithReadDB(ctx context.Context, fn func(*sql.DB) error) error 
 
 // SetEnabled toggles the periodic background check; enabling wakes the worker.
 func (s *Service) SetEnabled(ctx context.Context, enabled bool) error {
-	if _, err := s.db.ExecContext(ctx, `UPDATE household_openwarnings_settings SET enabled = ?, updated_at = ? WHERE id = 1`,
-		boolInt(enabled), time.Now().UnixMilli()); err != nil {
-		return fmt.Errorf("update OpenWarnings settings: %w", err)
+	if err := s.state.SetEnabled(ctx, enabled); err != nil {
+		return err
 	}
 	if enabled {
 		select {
@@ -575,7 +578,7 @@ func (s *Service) SetEnabled(ctx context.Context, enabled bool) error {
 
 // Status reports the persisted sync state merged with the in-memory active dataset.
 func (s *Service) Status(ctx context.Context) (Status, error) {
-	r, err := s.loadRow(ctx)
+	r, err := s.state.Load(ctx)
 	if err != nil {
 		return Status{}, err
 	}
@@ -583,13 +586,13 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	syncing := s.inflight != nil
 	s.syncMu.Unlock()
 	st := Status{
-		Enabled: r.enabled, EnrichmentDisabled: s.disabled, Syncing: syncing, CustomBaseURL: s.custom,
-		Version: r.version, SchemaVersion: r.schemaVersion, GeneratedAt: r.generatedAt,
-		LastCheckedAt: formatMillis(r.lastCheckedAt), LastSyncedAt: formatMillis(r.lastSyncedAt), LastError: r.lastError,
+		Enabled: r.Enabled, EnrichmentDisabled: s.disabled, Syncing: syncing, CustomBaseURL: s.custom,
+		Version: r.Version, SchemaVersion: r.SchemaVersion, GeneratedAt: r.GeneratedAt,
+		LastCheckedAt: formatMillis(r.LastCheckedAt), LastSyncedAt: formatMillis(r.LastSyncedAt), LastError: r.LastError,
 		TaxonomySource: "embedded",
 	}
-	st.ContributeURL, st.CustomContributeURL = s.contribute.status(r.contributeURL)
-	if err := json.Unmarshal([]byte(r.countsJSON), &st.Counts); err != nil {
+	st.ContributeURL, st.CustomContributeURL = s.contribute.status(r.ContributeURL)
+	if err := json.Unmarshal([]byte(r.CountsJSON), &st.Counts); err != nil {
 		return Status{}, fmt.Errorf("decode OpenWarnings counts: %w", err)
 	}
 	s.mu.RLock()
@@ -608,71 +611,9 @@ func formatMillis(ms int64) string {
 	return time.UnixMilli(ms).UTC().Format(time.RFC3339)
 }
 
-func boolInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
-// row mirrors household_openwarnings_settings.
-type row struct {
-	enabled                                                       bool
-	activeDir, version, schemaVersion, taxonomyVersion            string
-	generatedAt, contributeURL, sqliteSHA, taxonomySHA, noticeSHA string
-	countsJSON, lastError                                         string
-	lastCheckedAt, lastSyncedAt                                   int64
-}
-
-func (s *Service) loadRow(ctx context.Context) (row, error) {
-	var r row
-	err := s.db.QueryRowContext(ctx, `SELECT enabled, active_dir, installed_version, schema_version, taxonomy_version,
- generated_at, contribute_url, sqlite_sha256, taxonomy_sha256, notice_sha256, counts_json, last_error, last_checked_at, last_synced_at
- FROM household_openwarnings_settings WHERE id = 1`).Scan(&r.enabled, &r.activeDir, &r.version, &r.schemaVersion, &r.taxonomyVersion,
-		&r.generatedAt, &r.contributeURL, &r.sqliteSHA, &r.taxonomySHA, &r.noticeSHA, &r.countsJSON, &r.lastError, &r.lastCheckedAt, &r.lastSyncedAt)
-	if err != nil {
-		return row{}, fmt.Errorf("load OpenWarnings settings: %w", err)
-	}
-	return r, nil
-}
-
-// recordChecked stamps last_checked_at and stores lastError ("" on success). It uses its own
-// timeout so failures are recorded even after the sync context was cancelled.
+// recordChecked uses an independent timeout even when the sync context is cancelled.
 func (s *Service) recordChecked(lastError string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 	defer cancel()
-	now := time.Now().UnixMilli()
-	_, err := s.db.ExecContext(ctx, `UPDATE household_openwarnings_settings SET last_checked_at = ?, last_error = ?, updated_at = ? WHERE id = 1`,
-		now, lastError, now)
-	return err
-}
-
-func (s *Service) recordInstalled(ctx context.Context, m *Manifest, dir string) error {
-	counts, err := json.Marshal(m.Counts)
-	if err != nil {
-		return err
-	}
-	gz, _ := m.artifact(artifactSQLiteGz)
-	tax, _ := m.artifact(artifactTaxonomy)
-	notice, _ := m.artifact(artifactNotice)
-	now := time.Now().UnixMilli()
-	_, err = s.db.ExecContext(ctx, `UPDATE household_openwarnings_settings SET active_dir = ?, installed_version = ?, schema_version = ?,
- taxonomy_version = ?, generated_at = ?, contribute_url = ?, sqlite_sha256 = ?, taxonomy_sha256 = ?, notice_sha256 = ?, counts_json = ?,
- last_checked_at = ?, last_synced_at = ?, last_error = '', updated_at = ? WHERE id = 1`,
-		dir, m.Version, m.SchemaVersion, m.TaxonomyVersion, m.GeneratedAt, m.ContributeURL, gz.SHA256, tax.SHA256, notice.SHA256,
-		string(counts), now, now, now)
-	if err != nil {
-		return fmt.Errorf("record installed release: %w", err)
-	}
-	return nil
-}
-
-func (s *Service) clearInstalled(ctx context.Context, lastError string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE household_openwarnings_settings SET active_dir = '', installed_version = '', schema_version = '',
- taxonomy_version = '', generated_at = '', contribute_url = '', sqlite_sha256 = '', taxonomy_sha256 = '', notice_sha256 = '',
- counts_json = '{}', last_error = ?, updated_at = ? WHERE id = 1`, lastError, time.Now().UnixMilli())
-	if err != nil {
-		return fmt.Errorf("clear OpenWarnings install: %w", err)
-	}
-	return nil
+	return s.state.RecordChecked(ctx, lastError)
 }
