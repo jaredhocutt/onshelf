@@ -13,6 +13,9 @@ services:
         value: /data
       - key: ONSHELF_COOKIE_SECURE
         value: "1"
+      # Provision out-of-band in Render dashboard (32 random bytes, standard Base64).
+      - key: ONSHELF_MASTER_KEY_BASE64
+        sync: false
     disk:
       name: onshelf-data
       mountPath: /data

@@ -12,7 +12,8 @@
       "variables": {
         "PORT": "8089",
         "ONSHELF_DATA_DIR": "/data",
-        "ONSHELF_COOKIE_SECURE": "1"
+        "ONSHELF_COOKIE_SECURE": "1",
+        "ONSHELF_MASTER_KEY_BASE64": ""
       }
     }
   }
