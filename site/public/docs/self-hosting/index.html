@@ -400,6 +400,20 @@ ONSHELF_TRUSTED_PROXIES=10.0.0.5,172.18.0.1</code></pre>
             <p>In a container, run <code>docker exec -it onshelf /usr/local/bin/onshelf user create ...</code> (or <code>podman exec -it</code>) with the same flags. It prompts for the password (hidden, with confirmation) or reads the first line of piped standard input. The deprecated <code>--password</code> flag still works with a warning because CLI arguments appear in shell history and process listings.</p>
             <p>New data directories are created <code>0700</code>, export files <code>0600</code>, and any <code>.key</code> file with group or world permission bits logs a startup warning suggesting <code>chmod 600</code>. If you forget a password later, run <code>onshelf user set-password --email you@example.com</code> to reset it and revoke that user's sessions.</p>
 
+            <h2 id="audit-logs">Security audit logs</h2>
+            <p>OnShelf emits structured JSON security audit records to standard output with <code>"msg":"audit"</code> for authentication, account, API key, settings, and connector events (such as <code>auth.login</code>, <code>user.create</code>, <code>api_key.create</code>, <code>settings.llm.update</code>, and <code>audiobookshelf.link</code>). Records carry <code>time</code>, <code>level</code>, <code>event</code>, <code>outcome</code> (<code>success</code>, <code>failure</code>, or <code>throttled</code>), <code>actor_id</code>, <code>actor_role</code>, <code>target_id</code>, <code>client_ip</code>, and optional <code>reason</code> and <code>account_fingerprint</code> on failed logins. They never log passwords, hashes, session tokens, API keys, OIDC tokens, <code>Authorization</code> headers, encryption keys, or provider keys. See <a class="inline-link" href="https://github.com/jduncan-rva/onshelf/blob/main/SECURITY.md">SECURITY.md</a> for the full event list.</p>
+            <p>Filter audit lines with <code>jq</code> from whichever runtime you use:</p>
+            <pre class="code-block"><code># systemd or Podman Quadlet
+sudo journalctl -u onshelf.service -o cat | jq -R 'fromjson? | select(.msg == "audit")'
+
+# Docker or Podman container
+docker logs onshelf 2&gt;&amp;1 | jq -R 'fromjson? | select(.msg == "audit")'
+podman logs onshelf 2&gt;&amp;1 | jq -R 'fromjson? | select(.msg == "audit")'
+
+# PaaS log drain or saved JSONL export
+jq -R 'fromjson? | select(.msg == "audit")' &lt; onshelf.log</code></pre>
+            <p>In PaaS dashboards (Railway, Render, Fly.io) or external log drains, filter for JSON records where <code>msg</code> equals <code>"audit"</code> (and optionally <code>outcome != "success"</code> to spot failed or throttled sign-ins). Accurate <code>client_ip</code> values behind a reverse proxy or load balancer depend on configuring <a class="inline-link" href="#trusted-proxies"><code>ONSHELF_TRUSTED_PROXIES</code></a>; otherwise OnShelf records the proxy peer IP instead of walking <code>X-Forwarded-For</code>.</p>
+
             <h2 id="upgrades">Upgrades</h2>
             <p>Database migrations run automatically on startup. Every upgrade follows three steps:</p>
             <ol>
