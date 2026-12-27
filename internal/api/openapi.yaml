@@ -1329,8 +1329,10 @@ paths:
       summary: Sign in with email and password
       description: >-
         Failed attempts are throttled per normalized email and per client
-        address (the peer address, or the rightmost `X-Forwarded-For` entry
-        only when the peer is loopback). A session cookie presented with a
+        address. Loopback and `ONSHELF_TRUSTED_PROXIES` IPs/CIDRs are trusted:
+        for a trusted peer, `X-Forwarded-For` is walked right-to-left to the
+        first untrusted address; malformed or exhausted chains fall back to
+        the peer. Untrusted peers cannot supply forwarding headers. A session cookie presented with a
         successful sign-in is revoked before the new session is issued.
       security: []
       responses:
