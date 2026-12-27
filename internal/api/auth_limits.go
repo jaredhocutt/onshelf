@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -87,19 +88,21 @@ func (c *failureCounter) makeRoom(now time.Time) {
 // both budgets before verifying, so concurrent attempts cannot overrun them;
 // successful checks refund their reservation.
 type authLimiter struct {
-	mu      sync.Mutex
-	now     func() time.Time
-	account failureCounter
-	client  failureCounter
-	sem     chan struct{}
+	mu             sync.Mutex
+	now            func() time.Time
+	account        failureCounter
+	client         failureCounter
+	sem            chan struct{}
+	trustedProxies []netip.Prefix
 }
 
-func newAuthLimiter() *authLimiter {
+func newAuthLimiter(trustedProxies []netip.Prefix) *authLimiter {
 	return &authLimiter{
-		now:     time.Now,
-		account: failureCounter{limit: authAccountFailures, windows: make(map[string]failureWindow)},
-		client:  failureCounter{limit: authClientFailures, windows: make(map[string]failureWindow)},
-		sem:     make(chan struct{}, authMaxConcurrent),
+		trustedProxies: trustedProxies,
+		now:            time.Now,
+		account:        failureCounter{limit: authAccountFailures, windows: make(map[string]failureWindow)},
+		client:         failureCounter{limit: authClientFailures, windows: make(map[string]failureWindow)},
+		sem:            make(chan struct{}, authMaxConcurrent),
 	}
 }
 
@@ -116,7 +119,7 @@ func (l *authLimiter) wait(account, client string, now time.Time) time.Duration 
 // credential failure keeps the reservation, success refunds the client slot
 // and resets the account, and any other error refunds both.
 func (l *authLimiter) begin(w http.ResponseWriter, r *http.Request, account string) (finish func(err error, credFailure bool), ok bool) {
-	client := clientAddr(r)
+	client := clientAddr(r, l.trustedProxies)
 	l.mu.Lock()
 	wait := l.wait(account, client, l.now())
 	l.mu.Unlock()
@@ -166,25 +169,72 @@ func writeThrottled(w http.ResponseWriter, wait time.Duration) {
 	writeErr(w, http.StatusTooManyRequests, authThrottledMessage)
 }
 
-// clientAddr identifies the client by its peer address. Only a loopback peer
-// (the local reverse proxy) is trusted to report the client via the rightmost
-// X-Forwarded-For entry.
-func clientAddr(r *http.Request) string {
+// ParseTrustedProxies parses comma-separated IP addresses and CIDR prefixes.
+func ParseTrustedProxies(value string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	var prefixes []netip.Prefix
+	for _, entry := range strings.Split(value, ",") {
+		entry = strings.TrimSpace(entry)
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			addr = addr.Unmap()
+			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy %q", entry)
+		}
+		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+		prefixes = append(prefixes, prefix.Masked())
+	}
+	return prefixes, nil
+}
+
+func trustedProxy(addr netip.Addr, prefixes []netip.Prefix) bool {
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		return true
+	}
+	for _, prefix := range prefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientAddr ignores forwarding headers unless the immediate peer is trusted.
+func clientAddr(r *http.Request, prefixes []netip.Prefix) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	peer, err := netip.ParseAddr(host)
-	if err != nil || !peer.IsLoopback() {
+	if err != nil {
+		return host
+	}
+	peer = peer.Unmap()
+	host = peer.String()
+	if !trustedProxy(peer, prefixes) {
 		return host
 	}
 	values := r.Header.Values("X-Forwarded-For")
-	if len(values) == 0 {
-		return host
-	}
-	entries := strings.Split(values[len(values)-1], ",")
-	if fwd, err := netip.ParseAddr(strings.TrimSpace(entries[len(entries)-1])); err == nil {
-		return fwd.Unmap().String()
+	for i := len(values) - 1; i >= 0; i-- {
+		entries := strings.Split(values[i], ",")
+		for j := len(entries) - 1; j >= 0; j-- {
+			addr, err := netip.ParseAddr(strings.TrimSpace(entries[j]))
+			if err != nil {
+				return host
+			}
+			addr = addr.Unmap()
+			if !trustedProxy(addr, prefixes) {
+				return addr.String()
+			}
+		}
 	}
 	return host
 }

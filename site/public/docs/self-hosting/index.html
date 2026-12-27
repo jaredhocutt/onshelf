@@ -199,6 +199,7 @@ ONSHELF_ADDR=:8085 \
               <li><code>PORT</code> is used as <code>:&lt;PORT&gt;</code> when <code>ONSHELF_ADDR</code> is unset (the container image sets <code>PORT=8089</code>).</li>
               <li><code>ONSHELF_DATA_DIR</code> defaults to <code>./data</code>.</li>
               <li><code>ONSHELF_COOKIE_SECURE</code> defaults to <code>0</code>; set it to <code>1</code> once users reach OnShelf over HTTPS.</li>
+              <li><code>ONSHELF_TRUSTED_PROXIES</code> is optional and unset by default; see <a class="inline-link" href="#trusted-proxies">Trusted proxies</a>.</li>
             </ul>
             <p>Check that the server is up:</p>
             <pre class="code-block"><code>./onshelf healthcheck</code></pre>
@@ -379,6 +380,17 @@ sudo cp -a /srv/onshelf/data/*.key /srv/backups/onshelf-keys-$(date +%F)/</code>
 tailscale serve --bg http://127.0.0.1:8089
 tailscale serve status</code></pre>
             <p>Enable MagicDNS and HTTPS certificates in your Tailscale admin console first, then open the printed <code>https://&lt;host&gt;.&lt;tailnet&gt;.ts.net</code> URL on your phone. Run <code>tailscale serve reset</code> to stop serving.</p>
+
+            <h3 id="trusted-proxies">Trusted proxies</h3>
+            <p>OnShelf throttles repeated failed sign-ins by client IP. It reads the client address from <code>X-Forwarded-For</code> only when the request arrives from a trusted proxy. Loopback is always trusted, so the reverse proxies above on the same machine need no configuration. Set <code>ONSHELF_TRUSTED_PROXIES</code> only when the proxy connects from another address, such as a proxy on another host or a platform load balancer:</p>
+            <pre class="code-block"><code># Comma-separated IPs or CIDRs of your proxy addresses
+ONSHELF_TRUSTED_PROXIES=10.0.0.5,172.18.0.1</code></pre>
+            <ul>
+              <li>Unset keeps loopback-only trust.</li>
+              <li>List only the addresses your proxy actually connects from. A broad range such as <code>10.0.0.0/8</code> lets any host in it spoof client IPs and bypass throttling.</li>
+              <li>An invalid value stops OnShelf at startup rather than being ignored.</li>
+            </ul>
+            <p>See <a class="inline-link" href="https://github.com/jduncan-rva/onshelf/blob/main/SECURITY.md">SECURITY.md</a> and <a class="inline-link" href="https://github.com/jduncan-rva/onshelf/blob/main/DESIGN.md">DESIGN.md</a> for the full behavior.</p>
 
             <h2 id="first-run">First-run setup</h2>
             <p>OnShelf starts with no accounts. The first visit shows a setup screen, and the first account you create becomes the admin. Open your HTTPS address (or <code>http://localhost:8089</code> / <code>http://localhost:8085</code> locally) and enter an email, display name, and password of at least 8 characters.</p>
