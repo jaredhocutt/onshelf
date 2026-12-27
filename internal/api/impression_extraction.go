@@ -106,8 +106,8 @@ func (s *Server) handleBackfillWorkTags(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) registerImpressionExtractionRoutes(m *http.ServeMux) {
-	m.HandleFunc("POST /api/v1/works/{id}/impression/extract", s.requireAuth(s.handleExtractImpression))
-	m.HandleFunc("POST /api/v1/impression-extractions/backfill", s.requireAuth(s.handleBackfillImpressions))
-	m.HandleFunc("POST /api/v1/works/{id}/tags/index", s.requireAuth(s.handleIndexWorkTags))
-	m.HandleFunc("POST /api/v1/works/tags/backfill", s.requireAuth(s.handleBackfillWorkTags))
+	m.HandleFunc("POST /api/v1/works/{id}/impression/extract", s.requireAuth(s.rateLimit(rateClassLLM, s.handleExtractImpression)))
+	m.HandleFunc("POST /api/v1/impression-extractions/backfill", s.requireAuth(s.rateLimit(rateClassLLM, s.handleBackfillImpressions)))
+	m.HandleFunc("POST /api/v1/works/{id}/tags/index", s.requireAuth(s.rateLimit(rateClassLLM, s.handleIndexWorkTags)))
+	m.HandleFunc("POST /api/v1/works/tags/backfill", s.requireAuth(s.rateLimit(rateClassLLM, s.handleBackfillWorkTags)))
 }
