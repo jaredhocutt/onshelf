@@ -3,7 +3,9 @@ package secretkey
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -173,5 +175,162 @@ func TestMasterKeyPurposeIsolation(t *testing.T) {
 	}
 	if _, err := b.Open(blob, aad); !errors.Is(err, ErrDecrypt) {
 		t.Fatalf("different master key must fail, got %v", err)
+	}
+}
+
+const (
+	famA = "0123456789abcdef0123456789abcdef"
+	famB = "fedcba9876543210fedcba9876543210"
+)
+
+func fixtureKey(t *testing.T) *MasterKey {
+	t.Helper()
+	m, err := NewMasterKey(bytes.Repeat([]byte{0x42}, Size))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// Fixtures were sealed once and pinned: the legacy blob by the pre-family code,
+// so changes to either derivation make stored secrets fail here first.
+func TestBoxFixturesStayDecryptable(t *testing.T) {
+	t.Parallel()
+	m := fixtureKey(t)
+	legacy, err := m.Box(PurposeAudiobookshelf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := legacy.Open(mustHex(t, "42cc35ed03f45fefe0b4066be87d0b851cf570e9f9462b90beb8160651363e7aca1a470bead6d47b"), []byte("aad"))
+	if err != nil || string(got) != "legacy-token" {
+		t.Fatalf("legacy fixture: %q, %v", got, err)
+	}
+	family, err := m.FamilyBox(famA, PurposeLLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = family.Open(mustHex(t, "afa5d2065ef1ef6635b3ca3b9509c08e1c6ac3b975794f979f1dfe0104edaccc7d7237a6ace3e4b4"), []byte("aad"))
+	if err != nil || string(got) != "family-token" {
+		t.Fatalf("family fixture: %q, %v", got, err)
+	}
+}
+
+func TestFamilyBoxIsolation(t *testing.T) {
+	t.Parallel()
+	m := fixtureKey(t)
+	plain, aad := []byte("family-secret"), []byte("row-aad")
+	sealer, err := m.FamilyBox(famA, PurposeLLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := sealer.Seal(plain, aad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := m.FamilyBox(famA, PurposeLLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reopened.Open(blob, aad); err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("same family/purpose/AAD round-trip: %q, %v", got, err)
+	}
+	if _, err := reopened.Open(blob, []byte("other-aad")); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("wrong AAD must fail, got %v", err)
+	}
+	legacy, err := m.Box(PurposeLLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Open(blob, aad); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("legacy box must not open family blob, got %v", err)
+	}
+	for _, c := range []struct{ fam, purpose string }{{famB, string(PurposeLLM)}, {famA, string(PurposeEmbedding)}} {
+		other, err := m.FamilyBox(c.fam, Purpose(c.purpose))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := other.Open(blob, aad); !errors.Is(err, ErrDecrypt) {
+			t.Fatalf("%s/%s must not open %s/%s blob, got %v", c.fam, c.purpose, famA, PurposeLLM, err)
+		}
+	}
+}
+
+func TestFamilyBoxContextBoundaries(t *testing.T) {
+	t.Parallel()
+	m := fixtureKey(t)
+	// Shifting bytes between family and purpose, or forging a legacy label that
+	// spells out the scoped context, must never yield the same key.
+	scoped, err := m.FamilyBox(famA, "onshelf/v1/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := scoped.Seal([]byte("p"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shifted, err := m.FamilyBox("0123456789abcdef0123456789abcde0", "f"+"onshelf/v1/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged, err := m.Box(Purpose("onshelf/v1/family-box\x00" + famA + "onshelf/v1/x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string]*Box{"shifted": shifted, "forged legacy": forged} {
+		if _, err := b.Open(blob, nil); !errors.Is(err, ErrDecrypt) {
+			t.Fatalf("%s context must not open scoped blob, got %v", name, err)
+		}
+	}
+}
+
+func TestFamilyBoxRejections(t *testing.T) {
+	t.Parallel()
+	m := fixtureKey(t)
+	cases := []struct {
+		name, fam string
+		purpose   Purpose
+		want      string
+	}{
+		{"empty family", "", PurposeLLM, "family ID"},
+		{"short family", famA[:31], PurposeLLM, "family ID"},
+		{"long family", famA + "0", PurposeLLM, "family ID"},
+		{"uppercase family", strings.ToUpper(famA), PurposeLLM, "family ID"},
+		{"non-hex family", "g123456789abcdef0123456789abcdef", PurposeLLM, "family ID"},
+		{"empty purpose", famA, "", "key purpose is required"},
+	}
+	for _, tc := range cases {
+		if b, err := m.FamilyBox(tc.fam, tc.purpose); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: want error containing %q, got %v, %v", tc.name, tc.want, b, err)
+		}
+	}
+	var nilKey *MasterKey
+	if _, err := nilKey.FamilyBox(famA, PurposeLLM); err == nil {
+		t.Fatal("nil master key must fail")
+	}
+}
+
+func TestKeyFormattingRedacted(t *testing.T) {
+	t.Parallel()
+	m := fixtureKey(t)
+	b, err := m.FamilyBox(famA, PurposeLLM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []any{m, b} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+			out := fmt.Sprintf(verb, v)
+			if !strings.Contains(out, "redacted") || strings.Contains(out, "BBBB") || strings.Contains(out, "4242") {
+				t.Fatalf("%s of %T must redact, got %q", verb, v, out)
+			}
+		}
 	}
 }
