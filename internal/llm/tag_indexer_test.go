@@ -61,6 +61,7 @@ func TestExtractorIndexesWorkTags(t *testing.T) {
 		t.Fatal(err)
 	}
 	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
+	lib.SetLLMEnabledLookup(EnabledTx)
 	work, err := lib.CreateWork(ctx, admin.ID, library.CreateWorkInput{
 		Title:       "The Spy Who Came In",
 		Authors:     []string{"John le Carré"},
@@ -141,6 +142,7 @@ func TestExtractorRecordsTagIndexFailures(t *testing.T) {
 			ctx := context.Background()
 			settings, conn, dir := newTestStore(t)
 			lib := library.NewStore(conn, filepath.Join(dir, "covers"))
+			lib.SetLLMEnabledLookup(EnabledTx)
 			user, err := auth.NewStore(conn).SetupAdmin(ctx, "r@example.test", "R", "password123")
 			if err != nil {
 				t.Fatal(err)
@@ -178,6 +180,7 @@ func TestExtractorRecordsDisabledAndDecryptOutcomes(t *testing.T) {
 	ctx := context.Background()
 	settings, conn, dir := newTestStore(t)
 	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
+	lib.SetLLMEnabledLookup(EnabledTx)
 	user, err := auth.NewStore(conn).SetupAdmin(ctx, "r@example.test", "R", "password123")
 	if err != nil {
 		t.Fatal(err)
@@ -252,6 +255,7 @@ func TestExtractorTagCallbackOnlyAfterCommit(t *testing.T) {
 	ctx := context.Background()
 	settings, conn, dir := newTestStore(t)
 	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
+	lib.SetLLMEnabledLookup(EnabledTx)
 	user, err := auth.NewStore(conn).SetupAdmin(ctx, "r@example.test", "R", "password123")
 	if err != nil {
 		t.Fatal(err)

@@ -195,3 +195,29 @@ func TestStoreValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestEnabledTx(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, conn, _ := newTestStore(t)
+	check := func(want bool) {
+		t.Helper()
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if got, err := EnabledTx(ctx, tx); err != nil || got != want {
+			t.Fatalf("EnabledTx = %v, %v; want %v", got, err, want)
+		}
+	}
+	check(false) // missing settings
+	if _, err := store.Save(ctx, Update{Enabled: true, BaseURL: "http://127.0.0.1:1", ModelID: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if _, err := store.Save(ctx, Update{Enabled: false, BaseURL: "http://127.0.0.1:1", ModelID: "m"}); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+}

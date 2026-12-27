@@ -128,7 +128,7 @@ func (s *Store) maybeQueueWorkTagIndexingTx(ctx context.Context, tx *sql.Tx, wor
 // queued; refresh requeues regardless of prior tags or status so new catalog
 // metadata replaces automatic tags and supersedes any in-flight job.
 func (s *Store) queueEligibleWorkTagIndexingTx(ctx context.Context, tx *sql.Tx, workID string, refresh bool) (bool, error) {
-	enabled, err := llmEnabledTx(ctx, tx)
+	enabled, err := s.llmEnabledTx(ctx, tx)
 	if err != nil || !enabled {
 		return false, err
 	}

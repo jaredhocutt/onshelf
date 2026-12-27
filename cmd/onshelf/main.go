@@ -85,6 +85,7 @@ func openStores() (dataDir string, conn *sql.DB, authStore *auth.Store, libStore
 	}
 	authStore = auth.NewStore(conn)
 	libStore = library.NewStore(conn, coversDir)
+	libStore.SetLLMEnabledLookup(llm.EnabledTx)
 	resolver = metadata.NewResolver(metadata.Config{
 		GoogleBooksKey: os.Getenv("ONSHELF_GOOGLE_BOOKS_KEY"),
 		HardcoverToken: os.Getenv("ONSHELF_HARDCOVER_TOKEN"),
