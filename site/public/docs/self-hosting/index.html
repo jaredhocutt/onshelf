@@ -112,9 +112,14 @@
 
             <h2 id="compose">Run with Docker Compose (recommended)</h2>
             <p>For a quick one-line trial with the multi-arch (<code>linux/amd64</code>, <code>linux/arm64</code>) GHCR image:</p>
-            <pre class="code-block"><code>docker run --rm -p 127.0.0.1:8089:8089 -v onshelf-data:/data ghcr.io/jduncan-rva/onshelf:latest
+            <pre class="code-block"><code>openssl rand -out onshelf-master.key 32 &amp;&amp; chmod 600 onshelf-master.key
+docker run --rm -p 127.0.0.1:8089:8089 \
+  -v onshelf-data:/data \
+  -v "$PWD/onshelf-master.key:/run/secrets/onshelf-master-key:ro" \
+  -e ONSHELF_MASTER_KEY_FILE=/run/secrets/onshelf-master-key \
+  ghcr.io/jduncan-rva/onshelf:latest
 # Open http://localhost:8089</code></pre>
-            <p>For a persistent deployment, save this as <code>compose.yaml</code> (also available at <code>deploy/examples/compose.yaml</code>):</p>
+            <p>For a persistent deployment, create a 32-byte master key file outside the data volume (<code>sudo install -d -o root -g root -m 0700 /etc/onshelf &amp;&amp; sudo sh -c 'openssl rand 32 &gt; /etc/onshelf/master.key' &amp;&amp; sudo chmod 600 /etc/onshelf/master.key</code>) and save this as <code>compose.yaml</code> (also available at <code>deploy/examples/compose.yaml</code>):</p>
             <pre class="code-block"><code>services:
   onshelf:
     image: ghcr.io/jduncan-rva/onshelf:latest
@@ -124,14 +129,21 @@
       - "127.0.0.1:8089:8089"
     environment:
       ONSHELF_DATA_DIR: /data
+      ONSHELF_MASTER_KEY_FILE: /run/secrets/onshelf-master-key
       PORT: "8089"
       ONSHELF_COOKIE_SECURE: "1"
       TZ: UTC
     # Optional settings (SSO, metadata keys, Audiobookshelf allowlist):
     # env_file:
     #   - .env
+    secrets:
+      - onshelf-master-key
     volumes:
       - onshelf-data:/data
+
+secrets:
+  onshelf-master-key:
+    file: /etc/onshelf/master.key
 
 volumes:
   onshelf-data:</code></pre>
@@ -145,9 +157,15 @@ curl -fsS http://127.0.0.1:8089/api/v1/health</code></pre>
             <p>The fastest way to install the latest release binary—automatically detects your platform, downloads from GitHub Releases, and verifies the SHA-256 checksum:</p>
             <pre class="code-block"><code># macOS &amp; Linux (installs to ~/.local/bin)
 curl -fsSL https://onshelf.cc/install.sh | sh
-ONSHELF_DATA_DIR="$HOME/.onshelf" onshelf</code></pre>
+mkdir -p "$HOME/.config/onshelf"
+openssl rand -out "$HOME/.config/onshelf/master.key" 32 &amp;&amp; chmod 600 "$HOME/.config/onshelf/master.key"
+ONSHELF_DATA_DIR="$HOME/.onshelf" \
+ONSHELF_MASTER_KEY_FILE="$HOME/.config/onshelf/master.key" \
+onshelf</code></pre>
             <pre class="code-block"><code># Windows PowerShell (installs to %LOCALAPPDATA%\Programs\OnShelf)
 irm https://onshelf.cc/install.ps1 | iex
+$bytes = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+$env:ONSHELF_MASTER_KEY_BASE64 = [Convert]::ToBase64String($bytes)
 $env:ONSHELF_DATA_DIR = "$env:LOCALAPPDATA\OnShelf"; onshelf</code></pre>
             <p>Set <code>ONSHELF_VERSION</code> to pin a specific release tag, or <code>ONSHELF_INSTALL_DIR</code> to choose another folder. Inspect the scripts before running: <a class="inline-link" href="/install.sh">install.sh</a> · <a class="inline-link" href="/install.ps1">install.ps1</a>.</p>
 
@@ -190,11 +208,14 @@ make build    # writes static bin/onshelf</code></pre>
 
             <h3 id="serve">Start the server</h3>
             <p><code>onshelf serve</code> is the default command when you run the binary with no arguments:</p>
-            <pre class="code-block"><code>mkdir -p /srv/onshelf/data
+            <pre class="code-block"><code>mkdir -p /srv/onshelf/data /etc/onshelf
+openssl rand -out /etc/onshelf/master.key 32 &amp;&amp; chmod 600 /etc/onshelf/master.key
 ONSHELF_DATA_DIR=/srv/onshelf/data \
+ONSHELF_MASTER_KEY_FILE=/etc/onshelf/master.key \
 ONSHELF_ADDR=:8085 \
 ./onshelf serve</code></pre>
             <ul>
+              <li><code>ONSHELF_MASTER_KEY_FILE</code> (32 raw bytes outside <code>ONSHELF_DATA_DIR</code>) or <code>ONSHELF_MASTER_KEY_BASE64</code> (standard Base64 of 32 bytes) is required for <code>onshelf serve</code>—set exactly one. Offline CLI subcommands do not require it.</li>
               <li><code>ONSHELF_ADDR</code> defaults to <code>:8085</code> (and overrides <code>PORT</code> if both are set).</li>
               <li><code>PORT</code> is used as <code>:&lt;PORT&gt;</code> when <code>ONSHELF_ADDR</code> is unset (the container image sets <code>PORT=8089</code>).</li>
               <li><code>ONSHELF_DATA_DIR</code> defaults to <code>./data</code>.</li>
@@ -202,7 +223,7 @@ ONSHELF_ADDR=:8085 \
             </ul>
             <p>Check that the server is up:</p>
             <pre class="code-block"><code>./onshelf healthcheck</code></pre>
-            <p>For a quick local trial from a source checkout, <code>make run</code> builds and serves on <code>http://localhost:8085</code> with <code>./data</code>.</p>
+            <p>For a quick local trial from a source checkout, set <code>ONSHELF_MASTER_KEY_BASE64="$(openssl rand -base64 32)"</code> and run <code>make run</code> to build and serve on <code>http://localhost:8085</code> with <code>./data</code>.</p>
 
             <h3 id="systemd">Run under systemd</h3>
             <p>For bare-metal Linux hosts without containers, install the binary at <code>/usr/local/bin/onshelf</code>, create a dedicated user and data directory, and save the unit at <code>/etc/systemd/system/onshelf.service</code> (matching <code>deploy/examples/onshelf.service</code>):</p>
@@ -210,7 +231,10 @@ ONSHELF_ADDR=:8085 \
 sudo install -d -o onshelf -g onshelf -m 0700 /var/lib/onshelf
 sudo install -m 0755 onshelf /usr/local/bin/onshelf
 sudo install -d -o root -g root -m 0700 /etc/onshelf
-sudo install -o root -g onshelf -m 0640 /dev/null /etc/onshelf/onshelf.env</code></pre>
+sudo install -o root -g onshelf -m 0640 /dev/null /etc/onshelf/onshelf.env
+sudo sh -c 'openssl rand 32 &gt; /etc/onshelf/master.key'
+sudo chown root:onshelf /etc/onshelf/master.key
+sudo chmod 0640 /etc/onshelf/master.key</code></pre>
             <pre class="code-block"><code># /etc/systemd/system/onshelf.service
 [Unit]
 Description=OnShelf Home Library
@@ -223,8 +247,10 @@ User=onshelf
 Group=onshelf
 WorkingDirectory=/var/lib/onshelf
 Environment=ONSHELF_DATA_DIR=/var/lib/onshelf
+Environment=ONSHELF_MASTER_KEY_FILE=%d/onshelf-master-key
 Environment=ONSHELF_ADDR=127.0.0.1:8085
 Environment=ONSHELF_COOKIE_SECURE=1
+LoadCredential=onshelf-master-key:/etc/onshelf/master.key
 EnvironmentFile=-/etc/onshelf/onshelf.env
 ExecStart=/usr/local/bin/onshelf serve
 Restart=always
@@ -250,10 +276,13 @@ curl -fsS http://127.0.0.1:8085/api/v1/health</code></pre>
 # or build from source:
 podman build -f deploy/Containerfile -t onshelf:local .</code></pre>
             <p>The image is distroless (no shell or <code>curl</code>), runs <code>onshelf serve</code> with <code>PORT=8089</code> and <code>ONSHELF_DATA_DIR=/data</code>, exposes port 8089, and uses <code>/usr/local/bin/onshelf healthcheck</code>. Mount a host directory or named volume at <code>/data</code> to persist your library:</p>
-            <pre class="code-block"><code>mkdir -p /srv/onshelf/data
+            <pre class="code-block"><code>mkdir -p /srv/onshelf/data /etc/onshelf
+sudo sh -c 'openssl rand 32 &gt; /etc/onshelf/master.key' &amp;&amp; sudo chmod 600 /etc/onshelf/master.key
 podman run -d --name onshelf \
   -p 127.0.0.1:8089:8089 \
   -v /srv/onshelf/data:/data \
+  -v /etc/onshelf/master.key:/run/secrets/onshelf-master-key:ro \
+  -e ONSHELF_MASTER_KEY_FILE=/run/secrets/onshelf-master-key \
   -e ONSHELF_COOKIE_SECURE=1 \
   ghcr.io/jduncan-rva/onshelf:latest</code></pre>
             <p>Publishing on <code>127.0.0.1</code> keeps the port off external interfaces so only your local reverse proxy reaches it. On SELinux hosts, append <code>:Z</code> to the volume mount (<code>/srv/onshelf/data:/data:Z</code>).</p>
@@ -272,8 +301,10 @@ PublishPort=127.0.0.1:8089:8089
 StopTimeout=60
 
 Volume=/srv/onshelf/data:/data
+Secret=onshelf-master-key,type=mount,target=/run/secrets/onshelf-master-key
 
 Environment=ONSHELF_DATA_DIR=/data
+Environment=ONSHELF_MASTER_KEY_FILE=/run/secrets/onshelf-master-key
 Environment=PORT=8089
 Environment=ONSHELF_COOKIE_SECURE=1
 Environment=TZ=UTC
@@ -301,6 +332,7 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target</code></pre>
             <pre class="code-block"><code>sudo mkdir -p /srv/onshelf/data
+openssl rand 32 | sudo podman secret create onshelf-master-key -
 sudo systemctl daemon-reload
 sudo systemctl enable --now onshelf.service
 sudo systemctl status onshelf.service
@@ -324,22 +356,21 @@ sudo systemctl restart onshelf.service</code></pre>
               <tbody>
                 <tr><td><code>onshelf.db</code></td><td>SQLite database: accounts, catalog, reading state. Migrations run automatically on startup.</td><td>Yes</td></tr>
                 <tr><td><code>onshelf.db-wal</code>, <code>onshelf.db-shm</code></td><td>SQLite write-ahead log and shared-memory files while running. They belong with <code>onshelf.db</code>.</td><td>With <code>onshelf.db</code></td></tr>
-                <tr><td><code>audiobookshelf.key</code></td><td>32-byte AES-256 key for saved Audiobookshelf tokens (mode <code>0600</code>).</td><td>Yes, stored separately</td></tr>
-                <tr><td><code>llm.key</code>, <code>embeddings.key</code>, <code>reranker.key</code></td><td>AES-256 keys protecting stored API keys for optional AI features.</td><td>Yes, stored separately</td></tr>
                 <tr><td><code>covers/</code></td><td>Local cache of cover images.</td><td>Optional</td></tr>
               </tbody>
             </table>
             <div class="callout">
-              <p>The <code>*.key</code> files are secrets. Keep them readable only by the account that runs OnShelf. Each key is created the first time its feature is used. If encrypted credentials are saved but their key file is missing or corrupt, OnShelf refuses to start rather than generating a new key over them.</p>
+              <p>The external 32-byte master key (<code>ONSHELF_MASTER_KEY_FILE</code> or <code>ONSHELF_MASTER_KEY_BASE64</code>) lives <strong>outside</strong> <code>ONSHELF_DATA_DIR</code>. <code>onshelf serve</code> refuses to start if it is missing, invalid, duplicated, or placed inside the data directory. Keep a separate protected backup of the master key away from database backups.</p>
             </div>
 
             <h3 id="backups">Backups</h3>
-            <p>Take a live, WAL-consistent SQLite snapshot without stopping the server using <code>onshelf backup</code>, and copy encryption keys to a separate protected destination so a database backup alone cannot decrypt stored credentials:</p>
+            <p>Take a live, WAL-consistent SQLite snapshot without stopping the server using <code>onshelf backup</code>, and keep your external master key backed up in a separate protected destination so a database backup alone cannot decrypt stored credentials:</p>
             <pre class="code-block"><code>docker exec onshelf /usr/local/bin/onshelf backup /data/onshelf-backup-$(date +%F).db
 # or with Podman:
 podman exec onshelf /usr/local/bin/onshelf backup /data/onshelf-backup-$(date +%F).db
 
-sudo cp -a /srv/onshelf/data/*.key /srv/backups/onshelf-keys-$(date +%F)/</code></pre>
+# Back up the master key file separately (do not store alongside DB snapshots):
+sudo cp -p /etc/onshelf/master.key /srv/backups/onshelf-keys-$(date +%F)/master.key</code></pre>
             <p>You can also stop the server and copy <code>onshelf.db*</code> directly. For a per-user, lossless JSON export without credentials, run <code>onshelf export json --user you@example.com --output backup.json</code>. See <a class="inline-link" href="/docs/import-export/">Importing, Exporting &amp; Backups</a> for restore steps.</p>
 
             <h2 id="https-proxy">HTTPS with a reverse proxy</h2>
@@ -386,12 +417,12 @@ tailscale serve status</code></pre>
             <pre class="code-block"><code>ONSHELF_DATA_DIR=/srv/onshelf/data ./onshelf user create \
   --email you@example.com --name "Your Name" --role admin</code></pre>
             <p>In a container, run <code>docker exec -it onshelf /usr/local/bin/onshelf user create ...</code> (or <code>podman exec -it</code>) with the same flags. It prompts for the password (hidden, with confirmation) or reads the first line of piped standard input. The deprecated <code>--password</code> flag still works with a warning because CLI arguments appear in shell history and process listings.</p>
-            <p>New data directories are created <code>0700</code>, export files <code>0600</code>, and any <code>.key</code> file with group or world permission bits logs a startup warning suggesting <code>chmod 600</code>. If you forget a password later, run <code>onshelf user set-password --email you@example.com</code> to reset it and revoke that user's sessions.</p>
+            <p>New data directories are created <code>0700</code> and export files <code>0600</code>. Keep your external master key file readable only by the account running OnShelf (<code>0600</code> or via container/systemd secrets). If you forget a password later, run <code>onshelf user set-password --email you@example.com</code> to reset it and revoke that user's sessions.</p>
 
             <h2 id="upgrades">Upgrades</h2>
             <p>Database migrations run automatically on startup. Every upgrade follows three steps:</p>
             <ol>
-              <li>Take a live pre-upgrade backup with <code>onshelf backup</code> (and confirm your <code>*.key</code> backup is current).</li>
+              <li>Take a live pre-upgrade backup with <code>onshelf backup</code> (and confirm your separate external master-key backup is current).</li>
               <li>Pull the new GHCR image tag (<code>docker compose pull</code> / <code>podman pull</code>) or download and verify the new release binary from GitHub Releases.</li>
               <li>Restart OnShelf and verify both <code>onshelf version</code> and <code>GET /api/v1/health</code>.</li>
             </ol>

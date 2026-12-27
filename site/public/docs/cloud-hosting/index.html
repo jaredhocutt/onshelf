@@ -110,9 +110,10 @@
             </table>
 
             <h2 id="requirements">What a host needs</h2>
-            <p>OnShelf stores its SQLite database (WAL mode), cached covers, and encryption key files inside a single directory (<code>ONSHELF_DATA_DIR=/data</code>). Any external host must provide:</p>
+            <p>OnShelf stores its SQLite database (WAL mode) and cached covers inside a single directory (<code>ONSHELF_DATA_DIR=/data</code>). Any external host must provide:</p>
             <ul>
               <li><strong>A real POSIX persistent volume</strong> mounted at <code>/data</code> so data survives restarts and upgrades.</li>
+              <li><strong>A single external 32-byte master key</strong> supplied via either <code>ONSHELF_MASTER_KEY_BASE64</code> (standard Base64 of 32 bytes—recommended on PaaS hosts) or <code>ONSHELF_MASTER_KEY_FILE</code> (path to 32 raw bytes outside <code>/data</code>). Set exactly one; <code>onshelf serve</code> refuses to start without it. Generate one with <code>openssl rand -base64 32</code> and keep a protected backup separate from database backups.</li>
               <li><strong>A single instance (replica count = 1).</strong> SQLite expects one writer process on local block storage.</li>
               <li><strong>TLS termination</strong> (with <code>ONSHELF_COOKIE_SECURE=1</code>) so camera scanning, Offline Mode, and session cookies work securely.</li>
             </ul>
@@ -142,10 +143,10 @@
             <ol>
               <li>Create a new project and add a service from Docker image <code>ghcr.io/jduncan-rva/onshelf:latest</code> (or a pinned CalVer tag).</li>
               <li>Attach a persistent volume mounted at <code>/data</code>.</li>
-              <li>Set <code>PORT=8089</code>, <code>ONSHELF_DATA_DIR=/data</code>, and <code>ONSHELF_COOKIE_SECURE=1</code>, plus any optional keys from <code>deploy/examples/.env.example</code>.</li>
+              <li>Set <code>PORT=8089</code>, <code>ONSHELF_DATA_DIR=/data</code>, <code>ONSHELF_COOKIE_SECURE=1</code>, and secret <code>ONSHELF_MASTER_KEY_BASE64</code> (from <code>openssl rand -base64 32</code>), plus any optional keys from <code>deploy/examples/.env.example</code>.</li>
               <li>Generate a public domain (HTTPS is automatic) and keep replicas at <code>1</code>.</li>
             </ol>
-            <p><strong>Upgrades &amp; backups:</strong> Click <strong>Redeploy</strong> (or update the pinned image tag). Run live snapshots via <code>railway ssh -- /usr/local/bin/onshelf backup /data/onshelf-backup.db</code> alongside Railway volume snapshots, and keep copies of <code>/data/*.key</code> separately.</p>
+            <p><strong>Upgrades &amp; backups:</strong> Click <strong>Redeploy</strong> (or update the pinned image tag). Run live snapshots via <code>railway ssh -- /usr/local/bin/onshelf backup /data/onshelf-backup.db</code> alongside Railway volume snapshots, and store your <code>ONSHELF_MASTER_KEY_BASE64</code> backup separately.</p>
 
             <h2 id="fly">Fly.io</h2>
             <p>Low cost with NVMe volumes and optional scale-to-zero compute. Save this as <code>fly.toml</code> (matching <code>deploy/examples/fly.toml</code>):</p>
@@ -184,13 +185,15 @@ primary_region = "iad"
   memory = "512mb"</code></pre>
             <pre class="code-block"><code>fly launch --no-deploy --copy-config
 fly volumes create onshelf_data --size 3 --region iad
+# Required master key (back up separately from database snapshots):
+fly secrets set ONSHELF_MASTER_KEY_BASE64="$(openssl rand -base64 32)"
 # Optional secrets (SSO, metadata keys, Audiobookshelf allowlist):
 # fly secrets set ONSHELF_GOOGLE_BOOKS_KEY=... ONSHELF_AUDIOBOOKSHELF_URLS=https://abs.example.com
 fly deploy</code></pre>
             <div class="callout callout-warning">
               <p><strong>Keep Fly at one machine.</strong> Do not scale past 1 machine while using SQLite. Set <code>min_machines_running = 1</code> in <code>fly.toml</code> if you want Audiobookshelf sync and Discover to run continuously without waiting for HTTP traffic.</p>
             </div>
-            <p><strong>Upgrades &amp; backups:</strong> Run <code>fly deploy</code> (update the pinned tag in <code>fly.toml</code> first if pinned). Back up live with <code>fly ssh console -C "/usr/local/bin/onshelf backup /data/onshelf-backup.db"</code> alongside Fly volume snapshots, and store <code>/data/*.key</code> separately.</p>
+            <p><strong>Upgrades &amp; backups:</strong> Run <code>fly deploy</code> (update the pinned tag in <code>fly.toml</code> first if pinned). Back up live with <code>fly ssh console -C "/usr/local/bin/onshelf backup /data/onshelf-backup.db"</code> alongside Fly volume snapshots, and store your <code>ONSHELF_MASTER_KEY_BASE64</code> backup separately.</p>
 
             <h2 id="render">Render</h2>
             <p>Predictable flat-rate hosting using the Blueprint below (matching <code>deploy/examples/render.yaml</code>). Persistent disks on Render require a paid compute plan (Starter or higher) and automatically enforce a single instance with stop-before-start deploys.</p>
@@ -215,7 +218,7 @@ fly deploy</code></pre>
             <ol>
               <li>Create a Web Service with <strong>Existing Image</strong> set to <code>ghcr.io/jduncan-rva/onshelf:latest</code> (or deploy the Blueprint).</li>
               <li>Select the Starter plan (or larger) and add a persistent disk mounted at <code>/data</code>.</li>
-              <li>Set <code>ONSHELF_DATA_DIR=/data</code>, <code>ONSHELF_COOKIE_SECURE=1</code>, and health check path <code>/api/v1/health</code>.</li>
+              <li>Set <code>ONSHELF_DATA_DIR=/data</code>, <code>ONSHELF_COOKIE_SECURE=1</code>, secret environment variable <code>ONSHELF_MASTER_KEY_BASE64</code> (from <code>openssl rand -base64 32</code>), and health check path <code>/api/v1/health</code>.</li>
             </ol>
             <p><strong>Upgrades:</strong> Choose <strong>Manual Deploy → Deploy latest</strong> in the Render dashboard, or bump a pinned tag and redeploy.</p>
 
@@ -230,6 +233,7 @@ fly deploy</code></pre>
     restart: unless-stopped
     environment:
       ONSHELF_DATA_DIR: /data
+      ONSHELF_MASTER_KEY_BASE64: ${ONSHELF_MASTER_KEY_BASE64}
       PORT: "8089"
       ONSHELF_COOKIE_SECURE: "1"
       TZ: UTC
@@ -240,16 +244,16 @@ volumes:
   onshelf-data:</code></pre>
             <ol start="2">
               <li>Assign your domain to the <code>onshelf</code> service with destination port <code>8089</code> (HTTPS is provisioned automatically).</li>
-              <li>Keep replicas at <code>1</code>, add optional env vars in Coolify's <strong>Environment Variables</strong> tab, and click <strong>Deploy</strong>.</li>
+              <li>Keep replicas at <code>1</code>, set secret <code>ONSHELF_MASTER_KEY_BASE64</code> (from <code>openssl rand -base64 32</code>) and optional env vars in Coolify's <strong>Environment Variables</strong> tab, and click <strong>Deploy</strong>.</li>
             </ol>
-            <p><strong>Upgrades &amp; backups:</strong> Click <strong>Redeploy</strong> to pull the newest image for your tag. Coolify can snapshot the persistent volume; also store <code>*.key</code> files separately from database backups.</p>
+            <p><strong>Upgrades &amp; backups:</strong> Click <strong>Redeploy</strong> to pull the newest image for your tag. Coolify can snapshot the persistent volume; store your master key backup separately from database backups.</p>
 
             <h2 id="dokploy">Dokploy (self-hosted PaaS)</h2>
             <p><a class="inline-link" href="https://dokploy.com/" rel="noopener">Dokploy</a> is a lightweight open-source Docker PaaS with built-in Traefik routing and automatic Let's Encrypt certificates.</p>
             <ol>
               <li>Create a new <strong>Application</strong> (Provider: <strong>Docker</strong>) with image <code>ghcr.io/jduncan-rva/onshelf:latest</code>—or use a <strong>Compose</strong> service with the same snippet shown under <a class="inline-link" href="#coolify">Coolify</a>.</li>
               <li>Under <strong>Advanced → Mounts</strong>, add a persistent Volume mounted to <code>/data</code>.</li>
-              <li>Add environment variables <code>PORT=8089</code>, <code>ONSHELF_DATA_DIR=/data</code>, and <code>ONSHELF_COOKIE_SECURE=1</code>.</li>
+              <li>Add environment variables <code>PORT=8089</code>, <code>ONSHELF_DATA_DIR=/data</code>, <code>ONSHELF_COOKIE_SECURE=1</code>, and secret <code>ONSHELF_MASTER_KEY_BASE64</code> (from <code>openssl rand -base64 32</code>).</li>
               <li>Under <strong>Domains</strong>, attach your domain pointing to container port <code>8089</code> with HTTPS enabled, then click <strong>Deploy</strong>.</li>
             </ol>
             <p><strong>Upgrades:</strong> Click <strong>Deploy</strong> to pull the updated image tag.</p>
@@ -270,11 +274,18 @@ services:
       - "127.0.0.1:8089:8089"
     environment:
       ONSHELF_DATA_DIR: /data
+      ONSHELF_MASTER_KEY_FILE: /run/secrets/onshelf-master-key
       PORT: "8089"
       ONSHELF_COOKIE_SECURE: "1"
       TZ: UTC
+    secrets:
+      - onshelf-master-key
     volumes:
       - onshelf-data:/data
+
+secrets:
+  onshelf-master-key:
+    file: /etc/onshelf/master.key
 
 volumes:
   onshelf-data:</code></pre>
@@ -282,9 +293,12 @@ volumes:
 onshelf.example.com {
     reverse_proxy 127.0.0.1:8089
 }</code></pre>
-            <pre class="code-block"><code># Start
+            <pre class="code-block"><code># Create the master key outside the data volume
+sudo install -d -o root -g root -m 0700 /etc/onshelf
+sudo sh -c 'openssl rand 32 &gt; /etc/onshelf/master.key' &amp;&amp; sudo chmod 600 /etc/onshelf/master.key
+# Start
 docker compose up -d
-# Back up live (store *.key files separately)
+# Back up live (store master.key separately)
 docker exec onshelf /usr/local/bin/onshelf backup /data/backup-$(date +%F).db
 # Upgrade
 docker compose pull &amp;&amp; docker compose up -d</code></pre>
