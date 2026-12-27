@@ -219,6 +219,11 @@ func (s *Service) pollLoop(ctx context.Context) {
 	}
 }
 
+// RunOnce executes a single poll pass across all linked users.
+func (s *Service) RunOnce(ctx context.Context) {
+	s.PollAll(ctx)
+}
+
 // PollAll syncs all linked users sequentially, continuing to remaining users if one fails.
 func (s *Service) PollAll(ctx context.Context) {
 	if !s.Enabled() || !s.pollActive(ctx) {

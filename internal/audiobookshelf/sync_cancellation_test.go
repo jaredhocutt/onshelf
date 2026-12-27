@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -156,5 +157,129 @@ func TestServiceCombinedSyncCancellation(t *testing.T) {
 	svc.pollUser(ctx, fx.alice.ID)
 	if buf.Len() != 0 {
 		t.Fatalf("expected background sync to treat cancellation as expected, logged: %q", buf.String())
+	}
+}
+
+func TestServiceRunOnceAndCancellation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fx := newServiceFixture(t)
+
+	var blockMe atomic.Bool
+	var meHits atomic.Int32
+	enteredMe := make(chan struct{}, 4)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/me":
+			meHits.Add(1)
+			if blockMe.Load() {
+				select {
+				case enteredMe <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"abs-user","mediaProgress":[]}`))
+		case "/api/libraries":
+			_, _ = w.Write([]byte(`{"libraries":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	svc, err := NewService(Config{
+		DB:             fx.conn,
+		Library:        fx.lib,
+		MasterKey:      testMasterKey(t),
+		AllowedURLsEnv: upstream.URL,
+		HTTPClient:     upstream.Client(),
+		Now:            fx.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+
+	if _, err := svc.SaveCredentials(ctx, fx.alice.ID, upstream.URL, "tok_alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SaveCredentials(ctx, fx.bob.ID, upstream.URL, "tok_bob"); err != nil {
+		t.Fatal(err)
+	}
+
+	// RunOnce executes without Start().
+	svc.RunOnce(ctx)
+	if got := meHits.Load(); got != 2 {
+		t.Fatalf("meHits after RunOnce = %d, want 2", got)
+	}
+	for _, uid := range []string{fx.alice.ID, fx.bob.ID} {
+		st, err := svc.Status(ctx, uid)
+		if err != nil {
+			t.Fatalf("Status(%s): %v", uid, err)
+		}
+		if st.LastSyncAt == nil || *st.LastSyncAt == "" {
+			t.Fatalf("expected LastSyncAt to be set for %s after RunOnce", uid)
+		}
+		if st.LastError != "" {
+			t.Fatalf("unexpected LastError for %s: %q", uid, st.LastError)
+		}
+	}
+
+	// Pre-canceled ctx makes no HTTP requests and persists no sync error.
+	meHits.Store(0)
+	preCtx, cancelPre := context.WithCancel(ctx)
+	cancelPre()
+	svc.RunOnce(preCtx)
+	if got := meHits.Load(); got != 0 {
+		t.Fatalf("meHits with pre-canceled ctx = %d, want 0", got)
+	}
+	for _, uid := range []string{fx.alice.ID, fx.bob.ID} {
+		st, err := svc.Status(ctx, uid)
+		if err != nil {
+			t.Fatalf("Status(%s): %v", uid, err)
+		}
+		if st.LastError != "" {
+			t.Fatalf("unexpected LastError for %s after pre-canceled RunOnce: %q", uid, st.LastError)
+		}
+	}
+
+	// Mid-flight HTTP cancellation stops promptly, does not advance to the next user, and persists no error.
+	meHits.Store(0)
+	blockMe.Store(true)
+	midCtx, cancelMid := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		svc.RunOnce(midCtx)
+	}()
+
+	select {
+	case <-enteredMe:
+	case <-time.After(5 * time.Second):
+		cancelMid()
+		t.Fatal("timed out waiting for RunOnce to enter /api/me")
+	}
+
+	cancelMid()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunOnce did not exit promptly after context cancellation")
+	}
+
+	if got := meHits.Load(); got != 1 {
+		t.Fatalf("meHits after mid-flight cancel = %d, want 1 (must not advance to next user)", got)
+	}
+	for _, uid := range []string{fx.alice.ID, fx.bob.ID} {
+		st, err := svc.Status(ctx, uid)
+		if err != nil {
+			t.Fatalf("Status(%s): %v", uid, err)
+		}
+		if st.LastError != "" {
+			t.Fatalf("unexpected LastError for %s after mid-flight canceled RunOnce: %q", uid, st.LastError)
+		}
 	}
 }
