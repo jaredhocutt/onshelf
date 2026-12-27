@@ -388,3 +388,98 @@ func TestImpressionExtractionHouseholdIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestImpressionExtractionStatusChangeInvalidation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	str := func(v string) *string { return &v }
+
+	cases := []struct {
+		name       string
+		fromStatus string
+		toStatus   string
+		priorJSON  string
+		wantPrior  string
+		result     *Impression
+		forbid     []string
+	}{
+		{
+			name:       "dnf_to_read_rejects_dnf_reason",
+			fromStatus: "dnf",
+			toStatus:   "read",
+			result:     &Impression{Summary: "dropped for pacing", DNFReason: str("pacing")},
+			forbid:     []string{"dropped for pacing", "pacing", "dnf_reason"},
+		},
+		{
+			name:       "read_to_dnf_rejects_reread_keep",
+			fromStatus: "read",
+			toStatus:   "dnf",
+			priorJSON:  `{"summary":"prior note","moods":["dark"],"pace":null,"worked":[],"dragged":[],"dnf_reason":null,"keep":null}`,
+			wantPrior:  "prior note",
+			result:     &Impression{Summary: "would reread", Keep: str("reread")},
+			forbid:     []string{"would reread", "reread", "keep"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := ValidateImpression(tc.result, tc.fromStatus); err != nil {
+				t.Fatalf("expected result to be valid for %s: %v", tc.fromStatus, err)
+			}
+			s, user := catalogFixture(t)
+			enableLLM(t, s, true)
+			w, err := s.CreateWork(ctx, user, CreateWorkInput{Title: tc.name, Status: tc.fromStatus})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.UpsertUserState(ctx, user, w.ID, UserStateInput{Reflection: str("honest thoughts")}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.priorJSON != "" {
+				if _, err := s.db.Exec(`UPDATE user_books SET impression_json = ?, impression_locked = 0 WHERE user_id = ? AND work_id = ?`, tc.priorJSON, user, w.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			job := onlyJob(t, s)
+			if job.Status != tc.fromStatus {
+				t.Fatalf("queued job status %q want %q", job.Status, tc.fromStatus)
+			}
+
+			// Status-only change leaves the pending job intact.
+			if _, err := s.UpsertUserState(ctx, user, w.ID, UserStateInput{Status: str(tc.toStatus)}); err != nil {
+				t.Fatal(err)
+			}
+			if st, id := extractionRow(t, s, user, w.ID); st != ExtractionPending || id != job.JobID {
+				t.Fatalf("status-only change altered job: status=%q id=%q want=%q", st, id, job.JobID)
+			}
+
+			if err := s.ApplyExtraction(ctx, job, tc.result); err != nil {
+				t.Fatal(err)
+			}
+			d, err := s.GetWork(ctx, user, w.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.UserBook.Status != tc.toStatus {
+				t.Fatalf("stored status %q want %q", d.UserBook.Status, tc.toStatus)
+			}
+			if tc.wantPrior == "" {
+				if d.UserBook.Impression != nil {
+					t.Fatalf("rejected impression persisted: %+v", d.UserBook.Impression)
+				}
+			} else if d.UserBook.Impression == nil || d.UserBook.Impression.Summary != tc.wantPrior || d.UserBook.Impression.Keep != nil || d.UserBook.Impression.DNFReason != nil {
+				t.Fatalf("prior impression altered: %+v", d.UserBook.Impression)
+			}
+			e := d.UserBook.ImpressionExtraction
+			if e == nil || e.Status != ExtractionFailed || e.Error != "model returned an invalid impression" {
+				t.Fatalf("extraction outcome: %+v", e)
+			}
+			for _, secret := range tc.forbid {
+				if strings.Contains(e.Error, secret) {
+					t.Fatalf("extraction error %q echoed %q", e.Error, secret)
+				}
+			}
+		})
+	}
+}
