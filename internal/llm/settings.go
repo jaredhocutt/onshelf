@@ -242,3 +242,14 @@ func isValidDNSLabel(label string) bool {
 func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalidInput}, args...)...)
 }
+
+// EnabledTx reports whether the household LLM is enabled, reading through tx so
+// callers see their own snapshot. Missing settings mean disabled. It needs no
+// master key and satisfies library.LLMEnabledFunc.
+func EnabledTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var enabled bool
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT enabled FROM household_llm_settings WHERE id = 1), 0)`).Scan(&enabled); err != nil {
+		return false, fmt.Errorf("read llm enabled: %w", err)
+	}
+	return enabled, nil
+}

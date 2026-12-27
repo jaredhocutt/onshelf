@@ -45,6 +45,7 @@ func newExtractionFixture(t *testing.T) *extractionFixture {
 	}))
 	t.Cleanup(hang.Close)
 	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
+	lib.SetLLMEnabledLookup(llm.EnabledTx)
 	extractor := llm.NewExtractor(lib, settings)
 	hs := httptest.NewServer(NewServer(Config{Auth: auth.NewStore(conn), Library: lib, LLM: settings, Extractor: extractor}))
 	t.Cleanup(hs.Close)

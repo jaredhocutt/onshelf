@@ -154,3 +154,36 @@ func TestImportISBNFileMemberTopUp(t *testing.T) {
 		t.Fatalf("admin detail %+v %v", got, err)
 	}
 }
+
+// TestOpenStoresWiresLLMEnabled covers the shared production construction used
+// by every CLI command: an enabled import queues reflection extraction without a master key.
+func TestOpenStoresWiresLLMEnabled(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ONSHELF_DATA_DIR", dir)
+	t.Setenv("ONSHELF_DISABLE_ENRICHMENT", "1")
+	ctx := context.Background()
+	_, conn, as, store, _, closeDB := openStores()
+	t.Cleanup(closeDB)
+	user, err := as.CreateUser(ctx, "test@example.test", "Test", "password123", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO household_llm_settings (id, enabled, base_url, model_id, updated_at) VALUES (1, 1, 'http://127.0.0.1:1/v1', 'm', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "books.csv")
+	if err := os.WriteFile(path, []byte("Title,Author,Exclusive Shelf,My Review\nBook,Writer,read,Great fun\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := importFile(ctx, importHandler("goodreads"), as, store, user.Email, path, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := conn.QueryRowContext(ctx, `SELECT e.status FROM impression_extractions e JOIN user_books ub ON ub.work_id = e.work_id AND ub.user_id = e.user_id WHERE e.user_id = ?`, user.ID).Scan(&status); err != nil || status != library.ExtractionPending {
+		t.Fatalf("extraction status %q err=%v", status, err)
+	}
+	var tagStatus string
+	if err := conn.QueryRowContext(ctx, `SELECT index_tags_status FROM works LIMIT 1`).Scan(&tagStatus); err != nil || tagStatus != "pending" {
+		t.Fatalf("tag status %q err=%v", tagStatus, err)
+	}
+}

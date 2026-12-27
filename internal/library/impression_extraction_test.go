@@ -11,8 +11,16 @@ import (
 	"github.com/jduncan-rva/onshelf/internal/auth"
 )
 
+// testLLMEnabled mirrors llm.EnabledTx, which library tests cannot import.
+func testLLMEnabled(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var enabled bool
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT enabled FROM household_llm_settings WHERE id = 1), 0)`).Scan(&enabled)
+	return enabled, err
+}
+
 func enableLLM(t *testing.T, s *Store, enabled bool) {
 	t.Helper()
+	s.SetLLMEnabledLookup(testLLMEnabled)
 	if _, err := s.db.Exec(`INSERT INTO household_llm_settings (id, enabled, base_url, model_id, updated_at) VALUES (1, ?, 'http://llm.test/v1', 'm', 0)
 		ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled`, enabled); err != nil {
 		t.Fatal(err)
@@ -481,5 +489,57 @@ func TestImpressionExtractionStatusChangeInvalidation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLLMEnabledLookupSemantics(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, user := catalogFixture(t)
+	str := func(v string) *string { return &v }
+	boom := errors.New("lookup boom")
+
+	// Unconfigured and missing-settings lookups are explicitly disabled on both queue paths.
+	w, err := s.CreateWork(ctx, user, CreateWorkInput{Title: "Unconfigured"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ub, err := s.UpsertUserState(ctx, user, w.ID, UserStateInput{Reflection: str("hi")}); err != nil || ub.ImpressionExtraction.Status != ExtractionFailed {
+		t.Fatalf("unconfigured reflection: %+v err=%v", ub, err)
+	}
+	s.SetLLMEnabledLookup(testLLMEnabled) // no settings row
+	if ub, err := s.UpsertUserState(ctx, user, w.ID, UserStateInput{Reflection: str("hi again")}); err != nil || ub.ImpressionExtraction.Status != ExtractionFailed {
+		t.Fatalf("missing settings reflection: %+v err=%v", ub, err)
+	}
+	var status string
+	if err := s.db.QueryRow(`SELECT index_tags_status FROM works WHERE id = ?`, w.ID).Scan(&status); err != nil || status != "" {
+		t.Fatalf("disabled tag status %q err=%v", status, err)
+	}
+
+	// Lookup errors propagate and roll back both writes.
+	s.SetLLMEnabledLookup(func(context.Context, *sql.Tx) (bool, error) { return false, boom })
+	if _, err := s.UpsertUserState(ctx, user, w.ID, UserStateInput{Reflection: str("rolled back")}); !errors.Is(err, boom) {
+		t.Fatalf("reflection err=%v", err)
+	}
+	var reflection string
+	if err := s.db.QueryRow(`SELECT reflection FROM user_books WHERE user_id = ? AND work_id = ?`, user, w.ID).Scan(&reflection); err != nil || reflection != "hi again" {
+		t.Fatalf("reflection not rolled back: %q err=%v", reflection, err)
+	}
+	if _, err := s.CreateWork(ctx, user, CreateWorkInput{Title: "Rolled Back Work"}); !errors.Is(err, boom) {
+		t.Fatalf("create work err=%v", err)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM works WHERE title = 'Rolled Back Work'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("work not rolled back: n=%d err=%v", n, err)
+	}
+
+	// Enabled queues tag indexing on the create path.
+	enableLLM(t, s, true)
+	w2, err := s.CreateWork(ctx, user, CreateWorkInput{Title: "Enabled Work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT index_tags_status FROM works WHERE id = ?`, w2.ID).Scan(&status); err != nil || status != "pending" {
+		t.Fatalf("enabled tag status %q err=%v", status, err)
 	}
 }
