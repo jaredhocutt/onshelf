@@ -16,6 +16,7 @@ case "$TARGET" in
     DATA_DIR="/home/jduncan/onshelf-dev-data"
     SERVICE_PORT="8090"
     IMAGE_REPO="onshelf/onshelf-dev"
+    MASTER_KEY_SECRET="onshelf-dev-master-key"
     ;;
   *)
     echo "Unknown deploy target $TARGET; allowed values: dev" >&2
@@ -137,6 +138,13 @@ set -euo pipefail
 LATEST="${REG}/${IMAGE_REPO}:latest"
 
 sudo mkdir -p "$DATA_DIR"
+# The Quadlet mounts this rootful Podman secret as the required master key.
+# Provision it once on the host (32 random bytes that never leave the host,
+# never enter git or $DATA_DIR); an existing secret is never replaced.
+if ! sudo podman secret exists "$MASTER_KEY_SECRET"; then
+  head -c 32 /dev/urandom | sudo podman secret create "$MASTER_KEY_SECRET" - >/dev/null
+  echo "Provisioned missing Podman secret $MASTER_KEY_SECRET on host"
+fi
 sudo podman pull --tls-verify=false "$IMAGE_REF"
 
 BACKUP_DIR="$(mktemp -d)"
@@ -271,6 +279,7 @@ REMOTE_ROLLOUT
     CONTAINER_NAME="$CONTAINER_NAME" \
     SERVICE_NAME="$SERVICE_NAME" \
     DATA_DIR="$DATA_DIR" \
+    MASTER_KEY_SECRET="$MASTER_KEY_SECRET" \
     SERVICE_PORT="$SERVICE_PORT" \
     SHORT_SHA="$short_sha" \
     EXPECTED_COMMIT="$EXPECTED_COMMIT" \

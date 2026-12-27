@@ -6,6 +6,8 @@
 #   onshelf-dev-master-key  (mounted at /run/secrets/onshelf-dev-master-key)
 # Provision once on host:
 #   head -c 32 /dev/urandom | sudo podman secret create onshelf-dev-master-key -
+# deploy/deploy.sh runs this on the host when the secret is missing and never
+# replaces an existing one.
 #
 # Optional host-local operator environment (never committed to git, preserved
 # across deploys and rollbacks):

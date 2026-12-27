@@ -15,20 +15,21 @@ import (
 )
 
 const (
-	testRegistry       = "registry.example.test:5000"
-	testImageRepo      = "onshelf/onshelf-dev"
-	testLatestImage    = testRegistry + "/" + testImageRepo + ":latest"
-	testImageRef       = testRegistry + "/" + testImageRepo + "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	testContainerName  = "onshelf-dev"
-	testServiceName    = "onshelf-dev.service"
-	testDataDir        = "/home/jduncan/onshelf-dev-data"
-	testServicePort    = "8090"
-	testShortSHA       = "abc1234"
-	testExpectedCommit = "abc1234000000000000000000000000000000000"
-	testPrevCommit     = "1111111000000000000000000000000000000000"
-	testPrevRunningImg = "sha256:prev-running-image"
-	testPrevLatestImg  = "sha256:prev-latest-image"
-	testPinnedQuadImg  = testRegistry + "/onshelf/onshelf-dev:pinned99"
+	testRegistry        = "registry.example.test:5000"
+	testImageRepo       = "onshelf/onshelf-dev"
+	testLatestImage     = testRegistry + "/" + testImageRepo + ":latest"
+	testImageRef        = testRegistry + "/" + testImageRepo + "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	testContainerName   = "onshelf-dev"
+	testServiceName     = "onshelf-dev.service"
+	testDataDir         = "/home/jduncan/onshelf-dev-data"
+	testMasterKeySecret = "onshelf-dev-master-key"
+	testServicePort     = "8090"
+	testShortSHA        = "abc1234"
+	testExpectedCommit  = "abc1234000000000000000000000000000000000"
+	testPrevCommit      = "1111111000000000000000000000000000000000"
+	testPrevRunningImg  = "sha256:prev-running-image"
+	testPrevLatestImg   = "sha256:prev-latest-image"
+	testPinnedQuadImg   = testRegistry + "/onshelf/onshelf-dev:pinned99"
 )
 
 type rolloutFixture struct {
@@ -43,12 +44,13 @@ type rolloutFixture struct {
 	script          string
 
 	// Initial state
-	prevImg        string
-	prevLatestImg  string
-	hasQuadlet     bool
-	prevQuadlet    string
-	newQuadlet     string
-	expectedCommit string
+	prevImg            string
+	prevLatestImg      string
+	hasQuadlet         bool
+	hasMasterKeySecret bool
+	prevQuadlet        string
+	newQuadlet         string
+	expectedCommit     string
 
 	// Health responses by systemctl restart count:
 	// 0 = pre-rollout probe, 1 = rollout wait_for_health, 2+ = rollback wait_for_health.
@@ -295,6 +297,19 @@ case "$sub" in
       printf '%s' "$1" > "$STATE_DIR/latest_img"
     fi
     ;;
+  secret)
+    if [ "$#" -eq 2 ] && [ "$1" = "exists" ] && [ "$2" = "$MASTER_KEY_SECRET" ]; then
+      test -f "$STATE_DIR/master_secret_bytes"
+      exit $?
+    fi
+    if [ "$#" -eq 3 ] && [ "$1" = "create" ] && [ "$2" = "$MASTER_KEY_SECRET" ] && [ "$3" = "-" ]; then
+      wc -c | tr -d ' ' > "$STATE_DIR/master_secret_bytes"
+      count_inc secret_creates >/dev/null
+      exit 0
+    fi
+    echo "podman shim: unexpected secret args: $*" >&2
+    exit 99
+    ;;
   logs)
     exit 0
     ;;
@@ -428,6 +443,9 @@ func (f *rolloutFixture) run() rolloutResult {
 	if f.prevLatestImg != "" {
 		writeState("latest_img", f.prevLatestImg)
 	}
+	if f.hasMasterKeySecret {
+		writeState("master_secret_bytes", "32")
+	}
 	if f.hasQuadlet {
 		if err := os.WriteFile(f.quadletPath, []byte(f.prevQuadlet), 0o644); err != nil {
 			f.t.Fatalf("write initial quadlet: %v", err)
@@ -463,6 +481,7 @@ func (f *rolloutFixture) run() rolloutResult {
 		"CONTAINER_NAME=" + testContainerName,
 		"SERVICE_NAME=" + testServiceName,
 		"DATA_DIR=" + testDataDir,
+		"MASTER_KEY_SECRET=" + testMasterKeySecret,
 		"SERVICE_PORT=" + testServicePort,
 		"SHORT_SHA=" + testShortSHA,
 		"EXPECTED_COMMIT=" + f.expectedCommit,
@@ -559,6 +578,42 @@ func TestRemoteRolloutSuccess(t *testing.T) {
 	if strings.Contains(res.stderr, "rolling back") {
 		t.Fatalf("unexpected rollback stderr: %s", res.stderr)
 	}
+}
+
+func TestRemoteRolloutProvisionsMissingMasterKeySecret(t *testing.T) {
+	t.Parallel()
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%v", existing), func(t *testing.T) {
+			t.Parallel()
+			f := newRolloutFixture(t)
+			f.hasMasterKeySecret = existing
+			res := f.run()
+			if res.exitCode != 0 {
+				t.Fatalf("expected exit 0, got %d\nstdout: %s\nstderr: %s", res.exitCode, res.stdout, res.stderr)
+			}
+			creates, _ := os.ReadFile(filepath.Join(f.stateDir, "secret_creates"))
+			size, _ := os.ReadFile(filepath.Join(f.stateDir, "master_secret_bytes"))
+			wantCreates := "1"
+			if existing {
+				wantCreates = ""
+			}
+			if string(creates) != wantCreates || strings.TrimSpace(string(size)) != "32" {
+				t.Fatalf("secret creates=%q size=%q, want creates=%q size=32\nops: %v", creates, size, wantCreates, res.ops)
+			}
+			if i, j := indexOfOp(res.ops, "sudo podman secret exists "+testMasterKeySecret), indexOfOp(res.ops, "sudo systemctl restart"); i < 0 || i > j {
+				t.Fatalf("secret check must precede restart\nops: %v", res.ops)
+			}
+		})
+	}
+}
+
+func indexOfOp(ops []string, substr string) int {
+	for i, op := range ops {
+		if strings.Contains(op, substr) {
+			return i
+		}
+	}
+	return -1
 }
 
 func assertNoKeyFilesAndSameDataMount(t *testing.T, f *rolloutFixture, res rolloutResult) {
