@@ -32,12 +32,13 @@ const discoverLibraryWork = `(` + ownedWork + `
     OR EXISTS (SELECT 1 FROM read_runs rr WHERE rr.work_id = w.id AND rr.user_id = ?)
     OR EXISTS (SELECT 1 FROM user_up_next uun WHERE uun.work_id = w.id AND uun.user_id = ?))`
 
-const discoverHistoryCountQuery = `
-	SELECT COUNT(*) FROM (
-		SELECT work_id FROM user_books WHERE user_id = ? AND (status = 'read' OR rating IS NOT NULL)
+func discoverHistoryCountSQL(userExpr string) string {
+	return `SELECT COUNT(*) FROM (
+		SELECT work_id FROM user_books WHERE user_id = ` + userExpr + ` AND (status = 'read' OR rating IS NOT NULL)
 		UNION
-		SELECT work_id FROM read_runs WHERE user_id = ? AND status = 'finished'
+		SELECT work_id FROM read_runs WHERE user_id = ` + userExpr + ` AND status = 'finished'
 	)`
+}
 
 // DiscoverCandidate is one cached, Open Library-verified external recommendation.
 type DiscoverCandidate struct {
@@ -202,11 +203,7 @@ func (s *Store) ListDueDiscoverUsers(ctx context.Context) ([]DiscoverDueUser, er
 	rows, err := s.db.QueryContext(ctx, `
 		WITH counts AS (
 			SELECT u.id AS user_id,
-				(SELECT COUNT(*) FROM (
-					SELECT work_id FROM user_books WHERE user_id = u.id AND (status = 'read' OR rating IS NOT NULL)
-					UNION
-					SELECT work_id FROM read_runs WHERE user_id = u.id AND status = 'finished'
-				)) AS history_count
+				(`+discoverHistoryCountSQL("u.id")+`) AS history_count
 			FROM users u
 		)
 		SELECT c.user_id
@@ -263,7 +260,7 @@ func (s *Store) GetDiscoverProfile(ctx context.Context, userID string) (*Discove
 	if reqAt.Valid {
 		profile.Request = DiscoverRequest{requestedAt: reqAt.Int64, valid: true}
 	}
-	if err := tx.QueryRowContext(ctx, discoverHistoryCountQuery, userID, userID).Scan(&profile.HistoryCount); err != nil {
+	if err := tx.QueryRowContext(ctx, discoverHistoryCountSQL("?"), userID, userID).Scan(&profile.HistoryCount); err != nil {
 		return nil, fmt.Errorf("count discover history: %w", err)
 	}
 	rows, err := tx.QueryContext(ctx, `
