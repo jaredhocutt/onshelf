@@ -34,8 +34,7 @@ type Enricher struct {
 	wg          sync.WaitGroup
 	workTimeout time.Duration
 	// OnCatalogEnriched, when set before Start, is called after an enrichment
-	// commits successfully or persists a candidate or cover so the tag indexer
-	// picks up refreshed catalog metadata.
+	// succeeds, changes catalog data, or queues a newly eligible work for tags.
 	OnCatalogEnriched func()
 	// SeriesSettings, when set before Start, supplies household LLM settings for series fallback.
 	SeriesSettings *llm.Store
@@ -196,11 +195,11 @@ func (e *Enricher) enrichWork(p library.PendingWork) {
 func (e *Enricher) persistResult(p library.PendingWork, cand *library.CandidateBook, coverFile, lookupErr string) {
 	dbCtx, cancel := context.WithTimeout(e.ctx, persistTimeout)
 	defer cancel()
-	committed, err := e.store.ApplyEnrichment(dbCtx, p, cand, coverFile, lookupErr)
+	committed, notifyIndexer, err := e.store.ApplyEnrichment(dbCtx, p, cand, coverFile, lookupErr)
 	if err != nil && e.ctx.Err() == nil {
 		log.Printf("enricher: apply failed for %s: %v", p.ID, err)
 	}
-	if committed && (lookupErr == "" || cand != nil || coverFile != "") && e.OnCatalogEnriched != nil {
+	if notifyIndexer && e.OnCatalogEnriched != nil {
 		e.OnCatalogEnriched()
 	}
 	if !committed && coverFile != "" {

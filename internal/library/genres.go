@@ -51,17 +51,16 @@ func (s *Store) editGenresTx(ctx context.Context, tx *sql.Tx, workID string, ove
 	return err
 }
 
-func (s *Store) fillGenresTx(ctx context.Context, tx *sql.Tx, workID string, overrides map[string]bool, genres []string) error {
+func (s *Store) fillGenresTx(ctx context.Context, tx *sql.Tx, workID string, overrides map[string]bool, genres []string) (bool, error) {
 	if overrides["genres"] {
-		return nil
+		return false, nil
 	}
 	clean := NormalizeGenres(genres)
 	if len(clean) == 0 {
-		return nil
+		return false, nil
 	}
 	b, _ := json.Marshal(clean)
-	_, err := tx.ExecContext(ctx, `UPDATE works SET genres_json = ? WHERE id = ?`, string(b), workID)
-	return err
+	return rowsChanged(tx.ExecContext(ctx, `UPDATE works SET genres_json = ?1 WHERE id = ?2 AND genres_json != ?1`, string(b), workID))
 }
 
 // FacetScope optionally restricts genre and tag facet counts using the same

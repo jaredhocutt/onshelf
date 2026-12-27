@@ -243,7 +243,7 @@ func TestEnricherProcessOnce(t *testing.T) {
 		if err != nil || len(pending) != 1 || pending[0].ID != w.ID {
 			t.Fatalf("pending=%+v err=%v", pending, err)
 		}
-		if committed, err := store.ApplyEnrichment(ctx, pending[0], cand, "", errStr); !committed || err != nil {
+		if committed, _, err := store.ApplyEnrichment(ctx, pending[0], cand, "", errStr); !committed || err != nil {
 			t.Fatal(err)
 		}
 		got, _ := store.GetWork(ctx, user, w.ID)
@@ -660,7 +660,7 @@ func TestEnricherNotifiesTagIndexerAfterCommit(t *testing.T) {
 		t.Fatalf("after failure: status=%q notified=%d err=%v", got.EnrichmentStatus, notified, err)
 	}
 
-	// A failed run that commits a candidate still wakes the callback.
+	// A failed run that adds catalog metadata still wakes the callback.
 	nextPending := func() library.PendingWork {
 		t.Helper()
 		if err := store.QueueEnrichment(ctx, user, ok.ID); err != nil {
@@ -673,11 +673,17 @@ func TestEnricherNotifiesTagIndexerAfterCommit(t *testing.T) {
 		return items[0]
 	}
 	year := 1965
-	pCand := nextPending()
-	e.persistResult(pCand, &library.CandidateBook{Title: "Dune", FirstPublishedYear: &year}, "", "hardcover 503")
+	cand := &library.CandidateBook{Title: "Dune", FirstPublishedYear: &year}
+	e.persistResult(nextPending(), cand, "", "hardcover 503")
 	got, err := store.GetWork(ctx, user, ok.ID)
 	if err != nil || got.EnrichmentStatus != "failed" || got.FirstPublishedYear == nil || *got.FirstPublishedYear != year || notified != 2 {
 		t.Fatalf("after partial candidate: got=%+v notified=%d err=%v", got, notified, err)
+	}
+
+	// The same candidate on a subsequent attempt does not wake the indexer.
+	e.persistResult(nextPending(), cand, "", "hardcover 503")
+	if notified != 2 {
+		t.Fatalf("after unchanged partial candidate: notified=%d, want 2", notified)
 	}
 
 	// A failed run that commits a cover still wakes the callback.

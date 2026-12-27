@@ -309,7 +309,7 @@ func TestWorkIndexTagsFollowEnrichment(t *testing.T) {
 	}
 	enrich := func(t *testing.T, store *Store, id string, cand *CandidateBook, enrichErr string) {
 		t.Helper()
-		if committed, err := store.ApplyEnrichment(ctx, pendingSnapshot(t, store, id), cand, "", enrichErr); !committed || err != nil {
+		if committed, _, err := store.ApplyEnrichment(ctx, pendingSnapshot(t, store, id), cand, "", enrichErr); !committed || err != nil {
 			t.Fatalf("ApplyEnrichment committed=%v err=%v", committed, err)
 		}
 	}

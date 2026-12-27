@@ -118,14 +118,19 @@ func (s *Store) editIndexTagsTx(ctx context.Context, tx *sql.Tx, workID string, 
 	return err
 }
 
-// maybeQueueWorkTagIndexingTx queues an unlocked work for automatic tag indexing
+func (s *Store) maybeQueueWorkTagIndexingTx(ctx context.Context, tx *sql.Tx, workID string, refresh bool) error {
+	_, err := s.queueEligibleWorkTagIndexingTx(ctx, tx, workID, refresh)
+	return err
+}
+
+// queueEligibleWorkTagIndexingTx queues an unlocked work for automatic tag indexing
 // while an LLM provider is enabled. Without refresh only never-indexed works are
 // queued; refresh requeues regardless of prior tags or status so new catalog
 // metadata replaces automatic tags and supersedes any in-flight job.
-func (s *Store) maybeQueueWorkTagIndexingTx(ctx context.Context, tx *sql.Tx, workID string, refresh bool) error {
+func (s *Store) queueEligibleWorkTagIndexingTx(ctx context.Context, tx *sql.Tx, workID string, refresh bool) (bool, error) {
 	enabled, err := llmEnabledTx(ctx, tx)
 	if err != nil || !enabled {
-		return err
+		return false, err
 	}
 	var title, tagsJSON, status, overridesJSON string
 	err = tx.QueryRowContext(ctx, `
@@ -133,19 +138,19 @@ func (s *Store) maybeQueueWorkTagIndexingTx(ctx context.Context, tx *sql.Tx, wor
 		FROM works WHERE id = ?
 	`, workID).Scan(&title, &tagsJSON, &status, &overridesJSON)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("load work for tag indexing: %w", err)
+		return false, fmt.Errorf("load work for tag indexing: %w", err)
 	}
 	unindexed := status == "" && len(decodeStringSlice(tagsJSON)) == 0
 	if !(unindexed || refresh) || !autoIndexable(title, overridesJSON) {
-		return nil
+		return false, nil
 	}
 	if err := s.queueTagIndexingIDsTx(ctx, tx, []string{workID}); err != nil {
-		return fmt.Errorf("queue work tag indexing: %w", err)
+		return false, fmt.Errorf("queue work tag indexing: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 func hasOverride(overridesJSON, key string) bool {

@@ -426,46 +426,59 @@ func (work *catalogWork) fillFields(cand *CandidateBook) bool {
 	return titleChanged
 }
 
-func (s *Store) fillRelationshipsTx(ctx context.Context, tx *sql.Tx, workID string, overrides map[string]bool, cand *CandidateBook) error {
-	if !overrides["authors"] && len(cand.Authors) > 0 {
-		if err := s.fillAuthorsTx(ctx, tx, workID, cand.Authors); err != nil {
-			return err
+func (s *Store) fillRelationshipsTx(ctx context.Context, tx *sql.Tx, workID string, overrides map[string]bool, cand *CandidateBook) (bool, error) {
+	var authorsChanged, seriesChanged bool
+	var err error
+	if !overrides["authors"] && slices.ContainsFunc(cand.Authors, func(name string) bool { return NormalizeText(name) != "" }) {
+		authorsChanged, err = s.fillAuthorsTx(ctx, tx, workID, cand.Authors)
+		if err != nil {
+			return false, err
 		}
 	}
 	if !overrides["series"] && cand.SeriesName != "" {
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_series WHERE work_id = ?`, workID).Scan(&count); err != nil {
-			return err
-		}
-		if count == 0 {
-			if err := s.attachSeriesTx(ctx, tx, workID, cand.SeriesName, cand.SeriesPosition); err != nil {
-				return err
-			}
+		seriesChanged, err = s.fillSeriesTx(ctx, tx, workID, cand)
+		if err != nil {
+			return false, err
 		}
 	}
-	return s.fillGenresTx(ctx, tx, workID, overrides, cand.Genres)
+	genresChanged, err := s.fillGenresTx(ctx, tx, workID, overrides, cand.Genres)
+	return authorsChanged || seriesChanged || genresChanged, err
 }
 
-func (s *Store) fillAuthorsTx(ctx context.Context, tx *sql.Tx, workID string, authors []string) error {
-	var count int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM work_authors WHERE work_id = ?`, workID).Scan(&count); err != nil {
-		return err
+func (s *Store) fillSeriesTx(ctx context.Context, tx *sql.Tx, workID string, cand *CandidateBook) (bool, error) {
+	var exists bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM work_series WHERE work_id = ?)`, workID).Scan(&exists)
+	if err != nil || exists {
+		return false, err
 	}
-	if count != 0 {
-		return nil
+	return s.attachSeriesWithLabelTx(ctx, tx, workID, cand.SeriesName, cand.SeriesPosition, "")
+}
+
+func (s *Store) fillAuthorsTx(ctx context.Context, tx *sql.Tx, workID string, authors []string) (bool, error) {
+	var exists bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM work_authors WHERE work_id = ?)`, workID).Scan(&exists)
+	if err != nil || exists {
+		return false, err
 	}
 	if err := s.replaceAuthorsTx(ctx, tx, workID, authors); err != nil {
-		return err
+		return false, err
 	}
-	return s.recomputeNormalizedKeyTx(ctx, tx, workID)
+	return true, s.recomputeNormalizedKeyTx(ctx, tx, workID)
 }
 
 // fillEditionTx fills a missing page count on the edition that was looked up.
-func fillEditionTx(ctx context.Context, tx *sql.Tx, workID, editionID string, overrides map[string]bool, cand *CandidateBook) error {
+func fillEditionTx(ctx context.Context, tx *sql.Tx, workID, editionID string, overrides map[string]bool, cand *CandidateBook) (bool, error) {
 	if overrides["page_count"] || cand.PageCount == nil || editionID == "" {
-		return nil
+		return false, nil
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE editions SET page_count = ? WHERE id = ? AND work_id = ? AND page_count IS NULL`,
-		*cand.PageCount, editionID, workID)
-	return err
+	return rowsChanged(tx.ExecContext(ctx, `UPDATE editions SET page_count = ? WHERE id = ? AND work_id = ? AND page_count IS NULL`,
+		*cand.PageCount, editionID, workID))
+}
+
+func rowsChanged(res sql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
