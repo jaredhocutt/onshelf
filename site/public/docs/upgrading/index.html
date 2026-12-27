@@ -140,7 +140,19 @@ sudo podman exec onshelf /usr/local/bin/onshelf backup /data/pre-upgrade-$(date 
 
 # Binary / systemd
 ONSHELF_DATA_DIR=/var/lib/onshelf /usr/local/bin/onshelf backup /var/backups/onshelf/pre-upgrade-$(date +%F).db</code></pre>
-            <p><code>onshelf backup</code> uses SQLite <code>VACUUM INTO</code> to write a WAL-consistent snapshot with mode <code>0600</code> without stopping the server. It does <em>not</em> copy <code>*.key</code> files; keep a separate, protected backup of <code>audiobookshelf.key</code>, <code>llm.key</code>, <code>embeddings.key</code>, and <code>reranker.key</code> whenever they exist.</p>
+            <p><code>onshelf backup</code> uses SQLite <code>VACUUM INTO</code> to write a WAL-consistent snapshot with mode <code>0600</code> without stopping the server. It does <em>not</em> copy your external master key; keep database backups and master-key backups separate.</p>
+
+            <h2 id="master-key-cutover">Master-key cutover (one-time)</h2>
+            <p>Current releases replace the legacy <code>/data/*.key</code> files (<code>audiobookshelf.key</code>, <code>llm.key</code>, <code>embeddings.key</code>, <code>reranker.key</code>) with a single externally provisioned 32-byte master key supplied via exactly one of <code>ONSHELF_MASTER_KEY_FILE</code> (32 raw bytes outside <code>ONSHELF_DATA_DIR</code>) or <code>ONSHELF_MASTER_KEY_BASE64</code> (standard Base64 of 32 bytes). Old <code>*.key</code> files are no longer read, generated, or used as a fallback, and old ciphertext is not migrated.</p>
+            <ol>
+              <li>Take a pre-upgrade <code>onshelf backup</code> and copy any existing legacy <code>*.key</code> files to a protected location <strong>separate from the active data directory</strong> so you have pre-cutover recovery material.</li>
+              <li>Generate and provision one 32-byte master key outside <code>ONSHELF_DATA_DIR</code> (for example, <code>openssl rand -out onshelf-master.key 32 &amp;&amp; chmod 600 onshelf-master.key</code> for <code>ONSHELF_MASTER_KEY_FILE</code>, or <code>openssl rand -base64 32</code> for <code>ONSHELF_MASTER_KEY_BASE64</code>). Keep a separate protected backup of that master key.</li>
+              <li>Start the new release. <code>onshelf serve</code> fails loudly at startup—without printing key material—if the master key is missing, both sources are set, or the source is unreadable, malformed, wrong length, or inside the data directory.</li>
+              <li>Perform a <strong>one-time re-save</strong> of stored credentials in Settings: re-enter the user’s Audiobookshelf token and the admin LLM, embeddings, and reranker API keys. Because the old key files are not read, previously sealed values cannot be decrypted with the new master key.</li>
+            </ol>
+            <div class="callout callout-warning">
+              <p><strong>Rollback boundary during cutover.</strong> If the initial rollout fails <em>before</em> you re-save credentials, you can revert to the previous image/unit and unchanged data. <strong>After</strong> re-saving credentials under the new master key, the old release cannot decrypt the newly sealed values—rolling back past that point requires restoring your pre-cutover database backup and legacy <code>*.key</code> recovery material.</p>
+            </div>
 
             <h2 id="upgrade-compose">Docker Compose</h2>
             <p>If your <code>compose.yaml</code> tracks <code>:latest</code>, pull and recreate the container (your <code>onshelf-data</code> volume stays intact):</p>
@@ -159,6 +171,8 @@ docker rm onshelf
 docker run -d --name onshelf --restart unless-stopped \
   -p 127.0.0.1:8089:8089 \
   -v /srv/onshelf/data:/data \
+  -v /etc/onshelf/master.key:/run/secrets/onshelf-master-key:ro \
+  -e ONSHELF_MASTER_KEY_FILE=/run/secrets/onshelf-master-key \
   -e ONSHELF_COOKIE_SECURE=1 \
   ghcr.io/jduncan-rva/onshelf:latest
 curl -fsS http://127.0.0.1:8089/api/v1/health</code></pre>
@@ -227,7 +241,7 @@ sudo systemctl start onshelf.service
               <li>Remove stale WAL sidecar files so they cannot replay onto the restored snapshot:
                 <pre class="code-block"><code>rm -f /srv/onshelf/data/onshelf.db-wal /srv/onshelf/data/onshelf.db-shm</code></pre>
               </li>
-              <li>Copy your pre-upgrade backup back into place as <code>onshelf.db</code> (keep your existing <code>*.key</code> files in place):
+              <li>Copy your pre-upgrade backup back into place as <code>onshelf.db</code> (keep your matching external master key in place; see <a class="inline-link" href="#master-key-cutover">Master-key cutover</a> if rolling back across the cutover):
                 <pre class="code-block"><code>cp -p /srv/onshelf/data/pre-upgrade-YYYY-MM-DD.db /srv/onshelf/data/onshelf.db</code></pre>
               </li>
               <li>Switch your container tag (<code>ghcr.io/jduncan-rva/onshelf:&lt;PREVIOUS_VERSION&gt;</code>) or binary back to the previous version.</li>

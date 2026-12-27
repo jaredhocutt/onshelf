@@ -1,5 +1,9 @@
 # Generic rootful Podman Quadlet for OnShelf.
 # Copy to /etc/containers/systemd/onshelf.container, adjust paths and timezone,
+# provision the required master key secret out-of-band (raw 32 bytes, never in /data):
+#   head -c 32 /dev/urandom | sudo podman secret create onshelf-master-key -
+# Optional host-local operator environment:
+#   /etc/onshelf/onshelf.env  (root:root, mode 0600, systemd EnvironmentFile syntax)
 # then run: sudo systemctl daemon-reload && sudo systemctl enable --now onshelf.service
 
 [Unit]
@@ -14,8 +18,10 @@ PublishPort=127.0.0.1:8089:8089
 StopTimeout=60
 
 Volume=/srv/onshelf/data:/data
+Secret=onshelf-master-key,type=mount,target=/run/secrets/onshelf-master-key
 
 Environment=ONSHELF_DATA_DIR=/data
+Environment=ONSHELF_MASTER_KEY_FILE=/run/secrets/onshelf-master-key
 Environment=PORT=8089
 Environment=ONSHELF_COOKIE_SECURE=1
 Environment=TZ=UTC

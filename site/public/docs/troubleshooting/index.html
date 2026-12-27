@@ -121,11 +121,11 @@
             <h3 id="mcp-403">MCP requests return HTTP 403 behind a reverse proxy</h3>
             <p>The MCP SDK rejects loopback requests carrying a non-loopback <code>Host</code> header to prevent DNS rebinding. Either bind OnShelf to a non-loopback address (for example <code>PORT=8089</code> inside a container) or configure your reverse proxy to forward a loopback <code>Host</code> header for <code>/api/v1/mcp</code>.</p>
 
-            <h3 id="missing-key">Server refuses to start citing a missing or corrupt <code>*.key</code> file</h3>
-            <p>OnShelf stores encrypted Audiobookshelf tokens and AI provider keys in SQLite using separate 32-byte key files (<code>audiobookshelf.key</code>, <code>llm.key</code>, <code>embeddings.key</code>, <code>reranker.key</code>). If encrypted data exists in the database and the matching key file is missing or corrupt, <code>onshelf serve</code> fails loudly instead of overwriting it.</p>
+            <h3 id="missing-key">Master key configuration error vs. decryption failure</h3>
+            <p>Stored Audiobookshelf tokens and AI provider keys are sealed with separate domain-separated keys derived from a single external 32-byte master key (<code>ONSHELF_MASTER_KEY_FILE</code> or <code>ONSHELF_MASTER_KEY_BASE64</code>). OnShelf never writes key files into <code>ONSHELF_DATA_DIR</code> and never logs key material. Two different failure modes indicate different fixes:</p>
             <ul>
-              <li>Restore the original <code>*.key</code> file from your key backup with mode <code>0600</code>.</li>
-              <li>If a key is permanently lost, check that the file permissions and path under <code>ONSHELF_DATA_DIR</code> match the server user; once restored or cleared in Settings, normal startup resumes.</li>
+              <li><strong>Startup failure (<code>onshelf serve</code> refuses to start):</strong> configuration is missing or invalid—neither variable is set, both are set, the file is missing/unreadable or located inside <code>ONSHELF_DATA_DIR</code>, or the file/Base64 value is malformed or not exactly 32 bytes. Provide exactly one valid source outside the data directory (check permissions so the server user can read it). Offline CLI commands (<code>backup</code>, <code>check</code>, <code>import</code>, <code>export</code>, <code>user</code>, <code>healthcheck</code>, <code>version</code>) do not require the master key.</li>
+              <li><strong>Runtime decryption failure (server starts, credentials fail to decrypt):</strong> the configured master key is a valid 32-byte value, so startup succeeds, but it does not match the key that sealed the stored rows (for example, after restoring a database with a different key, or after upgrading from legacy <code>/data/*.key</code> files). Restore the matching master key from your separate key backup, or re-save the Audiobookshelf token and admin AI provider keys in Settings to seal them under the active master key.</li>
             </ul>
 
             <h3 id="locked-out">Locked out of an admin account</h3>

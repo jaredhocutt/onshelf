@@ -1,6 +1,9 @@
 # Plain Linux systemd unit for running the static OnShelf binary directly.
-# Place binary at /usr/local/bin/onshelf, data dir at /var/lib/onshelf,
-# optional env file at /etc/onshelf/onshelf.env (root:onshelf, mode 0640 or 0600).
+# Place binary at /usr/local/bin/onshelf, data dir at /var/lib/onshelf.
+# Provision the required master key out-of-band (raw 32 bytes, root:root, mode 0400,
+# never in /var/lib/onshelf):
+#   head -c 32 /dev/urandom | sudo install -m 0400 -o root -g root /dev/stdin /etc/onshelf/master.key
+# Optional env file at /etc/onshelf/onshelf.env (root:onshelf, mode 0640 or 0600).
 
 [Unit]
 Description=OnShelf Home Library
@@ -12,7 +15,9 @@ Type=simple
 User=onshelf
 Group=onshelf
 WorkingDirectory=/var/lib/onshelf
+LoadCredential=master-key:/etc/onshelf/master.key
 Environment=ONSHELF_DATA_DIR=/var/lib/onshelf
+Environment=ONSHELF_MASTER_KEY_FILE=%d/master-key
 Environment=ONSHELF_ADDR=127.0.0.1:8085
 Environment=ONSHELF_COOKIE_SECURE=1
 EnvironmentFile=-/etc/onshelf/onshelf.env

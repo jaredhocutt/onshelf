@@ -150,7 +150,7 @@
             <p>Set <code>suppress_reasoning</code> to <code>true</code> only if your model accepts <code>reasoning_effort: "none"</code>. When it is on, OnShelf sends that parameter with every request.</p>
 
             <h3 id="key-storage">API key storage</h3>
-            <p>The key is encrypted with AES-256-GCM under <code>$ONSHELF_DATA_DIR/llm.key</code> (mode <code>0600</code>). Back that file up separately from <code>onshelf.db</code>. If an encrypted key is stored and <code>llm.key</code> is missing or corrupt, OnShelf fails at startup rather than creating a new key.</p>
+            <p>The key is encrypted with AES-256-GCM using a domain-separated key derived from the single external 32-byte master key (<code>ONSHELF_MASTER_KEY_FILE</code> or <code>ONSHELF_MASTER_KEY_BASE64</code>). Back up the master key separately from <code>onshelf.db</code>. Missing or invalid master-key configuration stops <code>onshelf serve</code> at startup; a valid 32-byte key that does not match an existing ciphertext starts normally and fails at runtime when decrypting the stored key (re-save it in Settings to re-seal under the active key).</p>
 
             <h2 id="impressions">Impression extraction</h2>
             <p>When you save a non-empty reflection that changed, OnShelf queues a background job that turns it into a structured impression (moods, pace, worked and dragged facets, and so on). This happens for REST <code>PUT /api/v1/works/{id}/user-state</code>, MCP <code>set_reading_status</code>, and StoryGraph or Goodreads imports. Your save never waits on the model.</p>
@@ -171,7 +171,7 @@
             <p>Semantic search adds meaning-based matches to library search (<code>GET /api/v1/works</code>) and to MCP <code>search_library</code>. Lexical search still runs first, and filters still apply before any ranking. Empty and ISBN queries never call a provider, and the Bookstore Check, Up Next, and CLI lookups stay purely lexical.</p>
 
             <h3 id="embeddings">Embeddings</h3>
-            <p>Embeddings are a separate admin setting with the same shape as the LLM settings (<code>enabled</code>, <code>base_url</code>, <code>model_id</code>, and an optional key). OnShelf posts to <code>{base_url}/embeddings</code>. Its key is stored in <code>$ONSHELF_DATA_DIR/embeddings.key</code>, encrypted the same way as the LLM key.</p>
+            <p>Embeddings are a separate admin setting with the same shape as the LLM settings (<code>enabled</code>, <code>base_url</code>, <code>model_id</code>, and an optional key). OnShelf posts to <code>{base_url}/embeddings</code>. Its key is encrypted with its own domain-separated key derived from the same external master key.</p>
             <ul>
               <li><code>GET</code> and <code>PUT /api/v1/household/embeddings</code> manage the settings. <code>POST /api/v1/household/embeddings/test</code> checks the connection and vector dimensions.</li>
               <li><code>POST /api/v1/household/embeddings/backfill</code> clears recorded failures and re-indexes works that lack a current embedding. It returns <code>409</code> while disabled.</li>

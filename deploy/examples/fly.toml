@@ -4,6 +4,8 @@
 # Quickstart:
 #   fly launch --no-deploy --copy-config
 #   fly volumes create onshelf_data --size 3 --region iad
+#   # Provision the required 32-byte master key out-of-band (never commit it):
+#   fly secrets set ONSHELF_MASTER_KEY_BASE64="$(openssl rand -base64 32)"
 #   fly deploy
 
 app = "my-onshelf"

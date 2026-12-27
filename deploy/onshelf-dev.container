@@ -1,6 +1,12 @@
 # OnShelf dev environment as a rootful Podman Quadlet on apps.
 # Runs alongside prod on :8090 with its own isolated SQLite data directory.
 #
+# Required rootful Podman secret (provisioned out-of-band, raw 32 bytes, never
+# committed to git or stored inside /data):
+#   onshelf-dev-master-key  (mounted at /run/secrets/onshelf-dev-master-key)
+# Provision once on host:
+#   head -c 32 /dev/urandom | sudo podman secret create onshelf-dev-master-key -
+#
 # Optional host-local operator environment (never committed to git, preserved
 # across deploys and rollbacks):
 #   /etc/onshelf/onshelf-dev.env  (root:root, mode 0600, systemd EnvironmentFile syntax)
@@ -24,8 +30,10 @@ Pull=never
 StopTimeout=60
 
 Volume=/home/jduncan/onshelf-dev-data:/data
+Secret=onshelf-dev-master-key,type=mount,target=/run/secrets/onshelf-dev-master-key
 
 Environment=ONSHELF_DATA_DIR=/data
+Environment=ONSHELF_MASTER_KEY_FILE=/run/secrets/onshelf-dev-master-key
 Environment=ONSHELF_ADDR=:8090
 Environment=ONSHELF_COOKIE_SECURE=1
 Environment=TZ=America/New_York
