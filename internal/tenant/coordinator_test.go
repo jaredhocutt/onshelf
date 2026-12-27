@@ -1,0 +1,291 @@
+package tenant
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type passFunc = func(ctx context.Context, id string, lease *Lease) error
+
+func startTestCoordinator(t *testing.T, p *Pool, workers int, families []string, pass passFunc, log io.Writer) *Coordinator {
+	t.Helper()
+	c, err := StartCoordinator(context.Background(), CoordinatorConfig{
+		Pool:     p,
+		Families: func(context.Context) ([]string, error) { return families, nil },
+		Pass:     pass,
+		Workers:  workers,
+		Interval: time.Hour,
+		Logger:   slog.New(slog.NewTextHandler(log, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Stop)
+	return c
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Minute) // opening family DBs is slow under -race
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestCoordinatorCoalescesWakes(t *testing.T) {
+	t.Parallel()
+	p := newTestPool(t, t.TempDir(), 4)
+	var mu sync.Mutex
+	counts := map[string]int{}
+	started := make(chan string, 10)
+	unblock := make(chan struct{})
+	c := startTestCoordinator(t, p, 1, nil, func(ctx context.Context, id string, _ *Lease) error {
+		mu.Lock()
+		counts[id]++
+		mu.Unlock()
+		started <- id
+		<-unblock
+		return nil
+	}, io.Discard)
+
+	c.Wake("a")
+	if got := <-started; got != "a" {
+		t.Fatalf("first pass = %q", got)
+	}
+	// "a" is running: bursts collapse into one pending pass. The single worker
+	// is busy, so "b" stays queued and its burst collapses into one pass.
+	for range 20 {
+		c.Wake("a")
+		c.Wake("b")
+	}
+	close(unblock)
+	got := []string{<-started, <-started}
+	c.Stop()
+
+	if got[0] != "b" || got[1] != "a" {
+		t.Errorf("pass order after burst = %v; want [b a]", got)
+	}
+	if counts["a"] != 2 || counts["b"] != 1 {
+		t.Errorf("pass counts = %v; want a:2 b:1", counts)
+	}
+}
+
+func TestCoordinatorBoundsSweepConcurrency(t *testing.T) {
+	t.Parallel()
+	p := newTestPool(t, t.TempDir(), 4)
+	families := []string{"f1", "f2", "f3", "f4"}
+	var active, peak, done atomic.Int32
+	unblock := make(chan struct{})
+	startTestCoordinator(t, p, 2, families, func(ctx context.Context, id string, lease *Lease) error {
+		n := active.Add(1)
+		for {
+			old := peak.Load()
+			if n <= old || peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		<-unblock
+		active.Add(-1)
+		done.Add(1)
+		return lease.DB.PingContext(ctx)
+	}, io.Discard)
+
+	waitFor(t, "two concurrent passes", func() bool { return active.Load() == 2 })
+	time.Sleep(20 * time.Millisecond) // give a third worker a chance to appear
+	close(unblock)
+	waitFor(t, "all sweep passes", func() bool { return done.Load() == int32(len(families)) })
+	if got := peak.Load(); got != 2 {
+		t.Errorf("peak concurrency = %d; want 2", got)
+	}
+}
+
+func TestCoordinatorReleasesLeaseOnError(t *testing.T) {
+	t.Parallel()
+	p, err := NewPool(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	var logMu sync.Mutex
+	done := make(chan string, 2)
+	c := startTestCoordinator(t, p, 1, nil, func(ctx context.Context, id string, lease *Lease) error {
+		defer func() { done <- id }()
+		if err := lease.DB.PingContext(ctx); err != nil {
+			return err
+		}
+		return errors.New("secret reading note")
+	}, writerFunc(func(b []byte) (int, error) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return log.Write(b)
+	}))
+
+	// Capacity 1: the second family can only open if the first was released.
+	c.Wake("a")
+	<-done
+	waitFor(t, "a released", func() bool { return idle(p) == 1 })
+	c.Wake("b")
+	<-done
+	c.Stop()
+	if err := p.Close(); err != nil {
+		t.Fatalf("Pool.Close after failed passes = %v", err)
+	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	out := log.String()
+	if !strings.Contains(out, "family=a") || !strings.Contains(out, "family=b") {
+		t.Errorf("log missing family IDs: %s", out)
+	}
+	if strings.Contains(out, "secret") || strings.Contains(out, "acquire") {
+		t.Errorf("log leaked error text or acquire failure: %s", out)
+	}
+}
+
+func TestCoordinatorStopCancelsInFlightPass(t *testing.T) {
+	t.Parallel()
+	p, err := NewPool(t.TempDir(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	var passes atomic.Int32
+	c := startTestCoordinator(t, p, 1, nil, func(ctx context.Context, id string, _ *Lease) error {
+		passes.Add(1)
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}, io.Discard)
+
+	c.Wake("a")
+	<-started
+	c.Wake("a") // pending rerun must be dropped on shutdown
+	c.Stop()
+	c.Wake("a") // no-op after Stop
+	c.Stop()
+	if err := p.Close(); err != nil {
+		t.Fatalf("Pool.Close after Stop = %v", err)
+	}
+	if got := passes.Load(); got != 1 {
+		t.Errorf("passes = %d; want 1", got)
+	}
+}
+
+func TestCoordinatorParentCancelStopsWorkers(t *testing.T) {
+	t.Parallel()
+	p := newTestPool(t, t.TempDir(), 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	c, err := StartCoordinator(ctx, CoordinatorConfig{
+		Pool:     p,
+		Families: func(ctx context.Context) ([]string, error) { return nil, ctx.Err() },
+		Pass:     func(context.Context, string, *Lease) error { return nil },
+		Workers:  3,
+		Interval: time.Hour,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	stopped := make(chan struct{})
+	go func() { c.wg.Wait(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(time.Minute):
+		t.Fatal("workers did not exit after parent context cancellation")
+	}
+}
+
+func TestCoordinatorOverlappingWakes(t *testing.T) {
+	t.Parallel()
+	p := newTestPool(t, t.TempDir(), 4)
+	families := []string{"a", "b", "c"}
+	var mu sync.Mutex
+	active := map[string]int{}
+	var overlaps, passes atomic.Int32
+	c := startTestCoordinator(t, p, 3, families, func(ctx context.Context, id string, _ *Lease) error {
+		mu.Lock()
+		active[id]++
+		if active[id] > 1 {
+			overlaps.Add(1)
+		}
+		mu.Unlock()
+		time.Sleep(time.Millisecond)
+		mu.Lock()
+		active[id]--
+		mu.Unlock()
+		passes.Add(1)
+		return nil
+	}, io.Discard)
+
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Go(func() {
+			for j := range 50 {
+				c.Wake(families[(i+j)%len(families)])
+			}
+		})
+	}
+	wg.Wait()
+	waitFor(t, "queue drained", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.state) == 0
+	})
+	c.Stop()
+	if overlaps.Load() != 0 {
+		t.Errorf("%d overlapping passes for one family", overlaps.Load())
+	}
+	if passes.Load() < int32(len(families)) {
+		t.Errorf("passes = %d; want at least %d", passes.Load(), len(families))
+	}
+}
+
+// Not parallel: counts process goroutines, so it runs before parallel tests.
+func TestCoordinatorStopLeaksNoGoroutines(t *testing.T) {
+	p, err := NewPool(t.TempDir(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := runtime.NumGoroutine()
+	c := startTestCoordinator(t, p, 4, []string{"a", "b"}, func(ctx context.Context, id string, _ *Lease) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}, io.Discard)
+	c.Stop()
+	if err := p.Close(); err != nil { // also closes DB handle goroutines
+		t.Fatal(err)
+	}
+	waitFor(t, fmt.Sprintf("goroutines back to %d", before), func() bool {
+		return runtime.NumGoroutine() <= before
+	})
+}
+
+func TestStartCoordinatorRejectsIncompleteConfig(t *testing.T) {
+	t.Parallel()
+	if _, err := StartCoordinator(context.Background(), CoordinatorConfig{}); err == nil {
+		t.Fatal("StartCoordinator accepted an empty config")
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+func idle(p *Pool) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.idle.Len()
+}
