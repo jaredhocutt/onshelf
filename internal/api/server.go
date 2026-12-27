@@ -60,12 +60,19 @@ type Server struct {
 	handler     http.Handler
 	ssoAttempts *ssoAttempts
 	authLimits  *authLimiter
+	importSlots chan struct{}
 	// search holds the optional hybrid-search embedder and reranker; nil stages are skipped.
 	search library.SearchProviders
 }
 
 func NewServer(cfg Config) *Server {
-	s := &Server{cfg: cfg, mux: http.NewServeMux(), ssoAttempts: newSSOAttempts(), authLimits: newAuthLimiter()}
+	s := &Server{
+		cfg:         cfg,
+		mux:         http.NewServeMux(),
+		ssoAttempts: newSSOAttempts(),
+		authLimits:  newAuthLimiter(),
+		importSlots: make(chan struct{}, maxConcurrentImports),
+	}
 	if cfg.Embeddings != nil {
 		s.search.Embedder = llm.NewQueryEmbedder(cfg.Embeddings)
 	}

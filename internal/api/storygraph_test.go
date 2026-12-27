@@ -454,6 +454,14 @@ func TestImportConcurrentLimit429(t *testing.T) {
 		}
 	})
 
+	// A separate Server has independent import slots.
+	other := NewServer(Config{})
+	if rel, ok := other.acquireImportSlot(); !ok {
+		t.Fatal("other server import slot blocked by saturated server")
+	} else {
+		rel()
+	}
+
 	for _, tc := range []struct {
 		path string
 		ct   string
