@@ -254,6 +254,19 @@ func TestOpenWarningsContributionFirewallAndDeduplication(t *testing.T) {
 		t.Fatalf("expected edited identical warning to be refused with ErrInvalidInput, got %v", err)
 	}
 
+	// Scope-only and spoiler-only corrections to the dataset assertion remain eligible.
+	for _, item := range []library.OpenWarningsContributionWarningInput{
+		{LocalID: diffSeverityID, Severity: "minor", Note: "Off-page mention", Scope: "chapter 1"},
+		{LocalID: diffSeverityID, Severity: "minor", Note: "Off-page mention", Spoiler: true},
+	} {
+		got, err := env.store.ValidateOpenWarningsContribution(ctx, env.alice, w.ID, library.OpenWarningsContributionInput{
+			CC0Confirmed: true, OriginalObservation: true, Warnings: []library.OpenWarningsContributionWarningInput{item},
+		})
+		if err != nil || len(got.Warnings) != 1 || got.Warnings[0].Scope != item.Scope || got.Warnings[0].Spoiler != item.Spoiler {
+			t.Fatalf("correction %+v: got %+v, err %v", item, got, err)
+		}
+	}
+
 	// Firewall refuses non-eligible warnings.
 	for name, badID := range map[string]string{
 		"storygraph":   sgID,
