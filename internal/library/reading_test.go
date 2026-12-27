@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -192,14 +193,225 @@ func TestUpdateReadRunPatchSemantics(t *testing.T) {
 		t.Fatalf("empty PATCH changed run: %+v -> %+v", before, *got)
 	}
 
-	// Unauthorized edit and invalid status fail without mutating stored run.
+	// Whitespace-only status and format preserve existing values (never writing "unknown").
+	got, err = store.UpdateReadRun(ctx, alice, created.ID, ReadRunPatch{Status: " \t ", Format: "   "})
+	if err != nil {
+		t.Fatalf("whitespace-only PATCH failed: %v", err)
+	}
+	if !reflect.DeepEqual(*got, before) {
+		t.Fatalf("whitespace-only PATCH changed run: %+v -> %+v", before, *got)
+	}
+	assertMatchesStored(got)
+
+	// Padded valid status and format trim and apply cleanly.
+	got, err = store.UpdateReadRun(ctx, alice, created.ID, ReadRunPatch{Status: " reading ", Format: " Audiobook "})
+	if err != nil {
+		t.Fatalf("padded valid PATCH failed: %v", err)
+	}
+	want = before
+	want.Status = "reading"
+	want.Format = "audiobook"
+	if !reflect.DeepEqual(*got, want) {
+		t.Fatalf("padded valid PATCH = %+v, want %+v", *got, want)
+	}
+	assertMatchesStored(got)
+	before = *got
+
+	// Unauthorized edit and invalid (including padded invalid) status fail without mutating stored run.
 	if _, err := store.UpdateReadRun(ctx, bob, created.ID, ReadRunPatch{Status: "reading"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("bob UpdateReadRun = %v, want ErrNotFound", err)
 	}
-	if _, err := store.UpdateReadRun(ctx, alice, created.ID, ReadRunPatch{Status: "bogus"}); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("invalid status UpdateReadRun = %v, want ErrInvalidInput", err)
+	for _, badStatus := range []string{"bogus", " bogus "} {
+		if _, err := store.UpdateReadRun(ctx, alice, created.ID, ReadRunPatch{Status: badStatus}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("invalid status %q UpdateReadRun = %v, want ErrInvalidInput", badStatus, err)
+		}
 	}
 	assertMatchesStored(&before)
+}
+
+func TestAddReadRunAttachability(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, alice, bob := audiobookFixture(t)
+
+	assertNoBobState := func(t *testing.T, workID string) {
+		t.Helper()
+		var runs, states int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM read_runs WHERE user_id = ? AND work_id = ?`, bob, workID).Scan(&runs); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM user_books WHERE user_id = ? AND work_id = ?`, bob, workID).Scan(&states); err != nil {
+			t.Fatal(err)
+		}
+		if runs != 0 || states != 0 {
+			t.Fatalf("bob state persisted for %s: runs=%d user_books=%d", workID, runs, states)
+		}
+	}
+
+	privateWork, err := s.CreateWork(ctx, alice, CreateWorkInput{Title: "Alice Private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		workID string
+	}{
+		{"missing work", "missing-work"},
+		{"private work", privateWork.ID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if run, err := s.AddReadRun(ctx, bob, tc.workID, ReadRunInput{Status: "finished", Source: "manual"}); !errors.Is(err, ErrNotFound) || run != nil {
+				t.Fatalf("AddReadRun = (%+v, %v), want (nil, ErrNotFound)", run, err)
+			}
+			r, err := s.newReadRun(bob, tc.workID, ReadRunInput{Status: "finished", Source: "manual"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// insertReadRun itself must enforce attachability inside its transaction.
+			if err := s.insertReadRun(ctx, r); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("insertReadRun = %v, want ErrNotFound", err)
+			}
+			assertNoBobState(t, tc.workID)
+		})
+	}
+
+	newSharedWork := func(t *testing.T, title string) (*WorkDetail, string) {
+		t.Helper()
+		w, err := s.CreateWork(ctx, alice, CreateWorkInput{Title: title, Format: "hardcover", Owned: true, Status: "tbr"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(w.Copies) != 1 {
+			t.Fatalf("expected 1 copy for %s, got %d", title, len(w.Copies))
+		}
+		return w, w.Copies[0].ID
+	}
+	removeWork := func(removal, workID, copyID string) error {
+		switch removal {
+		case "delete-work":
+			return s.DeleteWork(ctx, alice, workID)
+		case "delete-copy":
+			return s.DeleteCopy(ctx, alice, copyID)
+		case "leave-tbr":
+			_, err := s.LeaveTBR(ctx, alice, workID, []ConfirmedCopy{{ID: copyID, Format: "hardcover", Quantity: 1}})
+			return err
+		default:
+			t.Fatalf("unknown removal %q", removal)
+			return nil
+		}
+	}
+
+	for _, removal := range []string{"delete-work", "delete-copy", "leave-tbr"} {
+		t.Run("concurrent "+removal, func(t *testing.T) {
+			w, copyID := newSharedWork(t, "Shared "+removal)
+
+			var wg sync.WaitGroup
+			var aliceErr, bobErr error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				aliceErr = removeWork(removal, w.ID, copyID)
+			}()
+			go func() {
+				defer wg.Done()
+				_, bobErr = s.AddReadRun(ctx, bob, w.ID, ReadRunInput{Status: "finished", Source: "manual"})
+			}()
+			wg.Wait()
+
+			if aliceErr != nil {
+				t.Fatalf("alice %s failed: %v", removal, aliceErr)
+			}
+			if bobErr != nil {
+				if !errors.Is(bobErr, ErrNotFound) {
+					t.Fatalf("bob AddReadRun during %s = %v, want nil or ErrNotFound", removal, bobErr)
+				}
+				assertNoBobState(t, w.ID)
+				return
+			}
+			var runs int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM read_runs WHERE user_id = ? AND work_id = ?`, bob, w.ID).Scan(&runs); err != nil {
+				t.Fatal(err)
+			}
+			if runs != 1 {
+				t.Fatalf("bob AddReadRun succeeded but found %d runs", runs)
+			}
+		})
+	}
+
+	// Sequential post-removal checks guarantee ErrNotFound when work is gone or private.
+	for _, removal := range []string{"delete-work", "delete-copy", "leave-tbr"} {
+		t.Run("after "+removal, func(t *testing.T) {
+			w, copyID := newSharedWork(t, "Removed "+removal)
+			if err := removeWork(removal, w.ID, copyID); err != nil {
+				t.Fatalf("alice %s failed: %v", removal, err)
+			}
+			if run, err := s.AddReadRun(ctx, bob, w.ID, ReadRunInput{Status: "finished", Source: "manual"}); !errors.Is(err, ErrNotFound) || run != nil {
+				t.Fatalf("bob AddReadRun after %s = (%+v, %v), want (nil, ErrNotFound)", removal, run, err)
+			}
+			assertNoBobState(t, w.ID)
+		})
+	}
+}
+
+func TestUpsertUserStateNormalizesTags(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, user := catalogFixture(t)
+
+	work, err := s.CreateWork(ctx, user, CreateWorkInput{Title: "Tag Work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertTagsMatch := func(got *UserBook, want []string, wantJSON string) {
+		t.Helper()
+		if !reflect.DeepEqual(got.Tags, want) {
+			t.Fatalf("returned tags = %#v, want %#v", got.Tags, want)
+		}
+		var raw string
+		if err := s.db.QueryRowContext(ctx, `SELECT tags_json FROM user_books WHERE user_id = ? AND work_id = ?`, user, work.ID).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		if raw != wantJSON {
+			t.Fatalf("committed tags_json = %q, want %q", raw, wantJSON)
+		}
+		detail, err := s.GetWork(ctx, user, work.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(detail.UserBook.Tags, want) {
+			t.Fatalf("GetWork tags = %#v, want %#v", detail.UserBook.Tags, want)
+		}
+	}
+
+	got, err := s.UpsertUserState(ctx, user, work.ID, UserStateInput{
+		Tags: []string{"  Sci-Fi ", "sci-fi", "", "   ", "Favorite", "favorite"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTagsMatch(got, []string{"Sci-Fi", "Favorite"}, `["Sci-Fi","Favorite"]`)
+
+	// Blank-only slice normalizes to non-nil empty slice matching "[]".
+	got, err = s.UpsertUserState(ctx, user, work.ID, UserStateInput{
+		Tags: []string{"   ", ""},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTagsMatch(got, []string{}, `[]`)
+
+	// Pre-existing unnormalized tags_json is also normalized on status-only upsert.
+	if _, err := s.db.ExecContext(ctx, `UPDATE user_books SET tags_json = ? WHERE user_id = ? AND work_id = ?`, `["  Legacy ", "legacy", ""]`, user, work.ID); err != nil {
+		t.Fatal(err)
+	}
+	reading := "reading"
+	got, err = s.UpsertUserState(ctx, user, work.ID, UserStateInput{Status: &reading})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTagsMatch(got, []string{"Legacy"}, `["Legacy"]`)
 }
 
 func TestReadingQueueRollback(t *testing.T) {

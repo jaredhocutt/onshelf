@@ -213,6 +213,7 @@ func (s *Store) upsertUserStateTx(ctx context.Context, tx *sql.Tx, userID, workI
 	prevReflection := cur.Reflection
 	in = conditionalUserState(cur.Status, in)
 	applyUserStateInput(&cur, in)
+	cur.Tags = normalizeStringSlice(cur.Tags)
 	if err := ValidateImpression(cur.Impression, cur.Status); err != nil {
 		return nil, err
 	}
@@ -221,6 +222,7 @@ func (s *Store) upsertUserStateTx(ctx context.Context, tx *sql.Tx, userID, workI
 		return nil, err
 	}
 	cur.UpdatedAt = s.now().UnixMilli()
+	tagsBytes, _ := json.Marshal(cur.Tags)
 
 	var saveRating sql.NullFloat64
 	if cur.Rating != nil {
@@ -239,7 +241,7 @@ func (s *Store) upsertUserStateTx(ctx context.Context, tx *sql.Tx, userID, workI
 			impression_overflow_json = excluded.impression_overflow_json,
 			date_added = excluded.date_added,
 			updated_at = excluded.updated_at
-	`, cur.UserID, cur.WorkID, cur.Status, saveRating, cur.Reflection, encodeStringSlice(cur.Tags), impressionJSON, cur.ImpressionLocked, overflowJSON, cur.DateAdded, cur.UpdatedAt)
+	`, cur.UserID, cur.WorkID, cur.Status, saveRating, cur.Reflection, string(tagsBytes), impressionJSON, cur.ImpressionLocked, overflowJSON, cur.DateAdded, cur.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -371,9 +373,6 @@ func (s *Store) AddReadRun(ctx context.Context, userID, workID string, in ReadRu
 	if err != nil {
 		return nil, err
 	}
-	if err := requireAttachableWork(ctx, s.db, userID, workID); err != nil {
-		return nil, err
-	}
 	if err := s.insertReadRun(ctx, r); err != nil {
 		return nil, err
 	}
@@ -466,14 +465,14 @@ func intPtr(v sql.NullInt64) *int {
 }
 
 func applyReadRunPatch(r *ReadRun, in ReadRunPatch) error {
-	if in.Status != "" {
-		if !validateRunStatus(in.Status) {
-			return fmt.Errorf("%w: invalid run status %q", ErrInvalidInput, in.Status)
+	if status := strings.TrimSpace(in.Status); status != "" {
+		if !validateRunStatus(status) {
+			return fmt.Errorf("%w: invalid run status %q", ErrInvalidInput, status)
 		}
-		r.Status = in.Status
+		r.Status = status
 	}
-	if in.Format != "" {
-		r.Format = NormalizeFormat(in.Format)
+	if format := strings.TrimSpace(in.Format); format != "" {
+		r.Format = NormalizeFormat(format)
 	}
 	if in.StartedAt != nil {
 		r.StartedAt = strings.TrimSpace(*in.StartedAt)
@@ -523,6 +522,9 @@ func (s *Store) insertReadRun(ctx context.Context, r *ReadRun) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := requireAttachableWork(ctx, tx, r.UserID, r.WorkID); err != nil {
+		return err
+	}
 	if err := insertReadRunTx(ctx, tx, r); err != nil {
 		return err
 	}
