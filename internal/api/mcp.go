@@ -41,7 +41,7 @@ func (s *Server) requireMCPKey(next http.Handler) http.Handler {
 		}
 		u, grant, err := s.authenticateBearer(r.Context(), token)
 		if errors.Is(err, auth.ErrInvalidAccessToken) {
-			writeInvalidToken(w, err)
+			s.writeInvalidToken(w, r, err)
 			return
 		}
 		if errors.Is(err, auth.ErrUnauthorized) {
