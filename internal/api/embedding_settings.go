@@ -116,5 +116,5 @@ func (s *Server) registerEmbeddingRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/v1/household/embeddings", s.requireAdmin(s.handleGetEmbeddingSettings))
 	m.HandleFunc("PUT /api/v1/household/embeddings", s.requireAdmin(denyAccessTokens(requireJSON(s.handlePutEmbeddingSettings))))
 	m.HandleFunc("POST /api/v1/household/embeddings/test", s.requireAdmin(s.handleTestEmbeddingSettings))
-	m.HandleFunc("POST /api/v1/household/embeddings/backfill", s.requireAdmin(s.handleBackfillEmbeddings))
+	m.HandleFunc("POST /api/v1/household/embeddings/backfill", s.requireAdmin(s.rateLimit(rateClassLLM, s.handleBackfillEmbeddings)))
 }
