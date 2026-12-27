@@ -148,6 +148,7 @@ func seedCancelFixture(t *testing.T) (*library.Store, *Extractor, context.Contex
 	bg := context.Background()
 	settings, conn, dir := newTestStore(t)
 	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
+	lib.SetLLMEnabledLookup(EnabledTx)
 	user, err := auth.NewStore(conn).SetupAdmin(bg, "r@example.test", "R", "password123")
 	if err != nil {
 		t.Fatal(err)
