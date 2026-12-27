@@ -450,3 +450,50 @@ func TestEmbeddingIndexerStopCancelsInFlightRequestWithoutFailureRows(t *testing
 		t.Fatalf("due jobs after shutdown = %d, %v; want %d", len(jobs), err, n)
 	}
 }
+
+func TestEmbeddingIndexerRunOnceCancellation(t *testing.T) {
+	t.Parallel()
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	f := newIndexerFixture(t, 1, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		entered <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+	t.Cleanup(func() { close(release) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f.x.RunOnce(ctx)
+	select {
+	case <-entered:
+		t.Fatal("pre-canceled RunOnce called provider")
+	default:
+	}
+
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { f.x.RunOnce(ctx); close(done) }()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunOnce did not call provider without Start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunOnce did not return after cancellation")
+	}
+	if got := f.rowCount(t, `1=1`); got != 0 {
+		t.Fatalf("embedding rows after cancellation = %d, want none", got)
+	}
+	jobs, err := f.lib.ListWorkEmbeddingJobs(context.Background(), f.spaceID, 0)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("due jobs after cancellation = %d, %v; want 1", len(jobs), err)
+	}
+}
