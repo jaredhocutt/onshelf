@@ -51,7 +51,7 @@ const ExtractionDisabledError = "LLM features are disabled"
 // (or records a disabled failure, still eligible for backfill). A manual
 // impression or any other reflection change drops the job so a stale result
 // can never apply. Unchanged reflections leave the job untouched.
-func syncImpressionExtractionTx(ctx context.Context, tx *sql.Tx, cur *UserBook, prevReflection string, manualImpression bool, now int64) error {
+func (s *Store) syncImpressionExtractionTx(ctx context.Context, tx *sql.Tx, cur *UserBook, prevReflection string, manualImpression bool, now int64) error {
 	if !manualImpression && cur.Reflection == prevReflection {
 		return loadExtraction(ctx, tx, cur)
 	}
@@ -62,7 +62,7 @@ func syncImpressionExtractionTx(ctx context.Context, tx *sql.Tx, cur *UserBook, 
 		cur.ImpressionExtraction = nil
 		return nil
 	}
-	enabled, err := llmEnabledTx(ctx, tx)
+	enabled, err := s.llmEnabledTx(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -76,12 +76,14 @@ func syncImpressionExtractionTx(ctx context.Context, tx *sql.Tx, cur *UserBook, 
 	return loadExtraction(ctx, tx, cur)
 }
 
-func llmEnabledTx(ctx context.Context, tx *sql.Tx) (bool, error) {
-	var enabled bool
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT enabled FROM household_llm_settings WHERE id = 1), 0)`).Scan(&enabled); err != nil {
-		return false, fmt.Errorf("read llm enabled: %w", err)
+func (s *Store) llmEnabledTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+	s.llmEnabledMu.RLock()
+	fn := s.llmEnabled
+	s.llmEnabledMu.RUnlock()
+	if fn == nil {
+		return false, nil
 	}
-	return enabled, nil
+	return fn(ctx, tx)
 }
 
 // putExtractionTx (re)creates the job with a never-reused job_id.

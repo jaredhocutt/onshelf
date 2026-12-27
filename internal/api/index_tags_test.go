@@ -65,6 +65,7 @@ func TestWorkTagIndexBackfillExcludesHiddenWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
+	lib.SetLLMEnabledLookup(llm.EnabledTx)
 	hs := httptest.NewServer(NewServer(Config{Auth: auth.NewStore(conn), Library: lib, LLM: settings}))
 	t.Cleanup(hs.Close)
 
@@ -145,5 +146,25 @@ func TestWorkTagIndexBackfillExcludesHiddenWork(t *testing.T) {
 	}
 	if r.StatusCode != http.StatusAccepted || detail.IndexTagsStatus != "pending" {
 		t.Fatalf("admin index with nil Extractor = %d status=%q: %s", r.StatusCode, detail.IndexTagsStatus, b)
+	}
+}
+
+func TestAutomaticWorkTagQueueingUsesEnabledSettings(t *testing.T) {
+	t.Parallel()
+	f := newExtractionFixture(t)
+	status := func(id string) string {
+		t.Helper()
+		var st string
+		if err := f.conn.QueryRow(`SELECT index_tags_status FROM works WHERE id = ?`, id).Scan(&st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	if st := status(f.createWork(map[string]any{"title": "Disabled Work"})); st != "" {
+		t.Fatalf("disabled create queued %q", st)
+	}
+	f.setEnabled(true)
+	if st := status(f.createWork(map[string]any{"title": "Enabled Work"})); st != "pending" {
+		t.Fatalf("enabled create status %q, want pending", st)
 	}
 }

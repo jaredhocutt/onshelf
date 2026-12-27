@@ -16,6 +16,7 @@ func TestExtractorAppliesValidatedImpression(t *testing.T) {
 	ctx := context.Background()
 	settings, conn, dir := newTestStore(t)
 	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
+	lib.SetLLMEnabledLookup(EnabledTx)
 	user, err := auth.NewStore(conn).SetupAdmin(ctx, "r@example.test", "R", "password123")
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +95,7 @@ func TestExtractorRecordsRedactedFailures(t *testing.T) {
 	ctx := context.Background()
 	settings, conn, dir := newTestStore(t)
 	lib := library.NewStore(conn, filepath.Join(dir, "covers"))
+	lib.SetLLMEnabledLookup(EnabledTx)
 	user, err := auth.NewStore(conn).SetupAdmin(ctx, "r@example.test", "R", "password123")
 	if err != nil {
 		t.Fatal(err)

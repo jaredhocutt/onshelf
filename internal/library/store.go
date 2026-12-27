@@ -29,6 +29,8 @@ type Store struct {
 	openWarningsMu                    sync.RWMutex
 	openWarningsLookup                OpenWarningsLookup
 	openWarningsContributionAvailable func(context.Context) (bool, error)
+	llmEnabledMu                      sync.RWMutex
+	llmEnabled                        LLMEnabledFunc
 }
 
 func NewStore(conn *sql.DB, coversDir string) *Store {
@@ -37,6 +39,18 @@ func NewStore(conn *sql.DB, coversDir string) *Store {
 		coversDir: coversDir,
 		now:       time.Now,
 	}
+}
+
+// LLMEnabledFunc reports whether household LLM features are enabled, reading
+// through the supplied transaction so the check sees the caller's snapshot.
+type LLMEnabledFunc func(ctx context.Context, tx *sql.Tx) (bool, error)
+
+// SetLLMEnabledLookup injects the LLM-enabled check used when queueing
+// automatic reflection extraction and work tag indexing. Unset means disabled.
+func (s *Store) SetLLMEnabledLookup(fn LLMEnabledFunc) {
+	s.llmEnabledMu.Lock()
+	s.llmEnabled = fn
+	s.llmEnabledMu.Unlock()
 }
 
 // SetTaxonomyProvider configures an optional dynamic taxonomy supplier used for
