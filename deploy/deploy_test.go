@@ -1,6 +1,7 @@
 package deploy_test
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"reflect"
@@ -82,7 +83,31 @@ func TestDeployScriptsSyntax(t *testing.T) {
 	}
 }
 
-func assertQuadletContract(t *testing.T, path, envFile, dataDir, port, imageLine string) {
+func assertQuadletMasterKey(t *testing.T, path, raw string, containerLines []string, secretName string) {
+	t.Helper()
+	mountPath := "/run/secrets/" + secretName
+	if strings.HasPrefix(mountPath, "/data/") || mountPath == "/data" {
+		t.Fatalf("%s master key mount %q must be outside /data", path, mountPath)
+	}
+	wantSecret := "Secret=" + secretName + ",type=mount,target=" + mountPath
+	wantEnv := "Environment=ONSHELF_MASTER_KEY_FILE=" + mountPath
+	if !containsLine(containerLines, wantSecret) {
+		t.Fatalf("%s [Container] missing %q: %v", path, wantSecret, containerLines)
+	}
+	if !containsLine(containerLines, wantEnv) {
+		t.Fatalf("%s [Container] missing %q: %v", path, wantEnv, containerLines)
+	}
+	for _, line := range containerLines {
+		if strings.Contains(line, "ONSHELF_MASTER_KEY_BASE64") {
+			t.Fatalf("%s [Container] must not set both master key sources: %q", path, line)
+		}
+	}
+	if !strings.Contains(raw, secretName) || !strings.Contains(raw, "out-of-band") {
+		t.Fatalf("%s comments must document out-of-band provisioning of %s", path, secretName)
+	}
+}
+
+func assertQuadletContract(t *testing.T, path, envFile, dataDir, port, imageLine, secretName string) {
 	t.Helper()
 	rawBytes, err := os.ReadFile(path)
 	if err != nil {
@@ -90,6 +115,7 @@ func assertQuadletContract(t *testing.T, path, envFile, dataDir, port, imageLine
 	}
 	raw := string(rawBytes)
 	sections := parseQuadletSections(raw)
+	assertQuadletMasterKey(t, path, raw, sections["Container"], secretName)
 
 	var serviceEnvFiles []string
 	for _, line := range sections["Service"] {
@@ -168,16 +194,120 @@ func assertQuadletContract(t *testing.T, path, envFile, dataDir, port, imageLine
 	}
 }
 
+func assertComposeMasterKeyContract(t *testing.T) {
+	t.Helper()
+	rawBytes, err := os.ReadFile("examples/compose.yaml")
+	if err != nil {
+		t.Fatalf("read examples/compose.yaml: %v", err)
+	}
+	raw := string(rawBytes)
+	for _, want := range []string{
+		"ONSHELF_MASTER_KEY_FILE: /run/secrets/onshelf_master_key",
+		"onshelf_master_key",
+		"file: ./secrets/onshelf-master-key",
+		"out-of-band",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("examples/compose.yaml missing %q", want)
+		}
+	}
+	if strings.Contains(raw, "ONSHELF_MASTER_KEY_BASE64") {
+		t.Fatal("examples/compose.yaml must not set ONSHELF_MASTER_KEY_BASE64")
+	}
+}
+
+func assertSystemdMasterKeyContract(t *testing.T) {
+	t.Helper()
+	rawBytes, err := os.ReadFile("examples/onshelf.service")
+	if err != nil {
+		t.Fatalf("read examples/onshelf.service: %v", err)
+	}
+	raw := string(rawBytes)
+	sections := parseQuadletSections(raw)
+	for _, want := range []string{
+		"LoadCredential=master-key:/etc/onshelf/master.key",
+		"Environment=ONSHELF_MASTER_KEY_FILE=%d/master-key",
+	} {
+		if !containsLine(sections["Service"], want) {
+			t.Fatalf("examples/onshelf.service [Service] missing %q: %v", want, sections["Service"])
+		}
+	}
+	for _, line := range sections["Service"] {
+		if strings.Contains(line, "ONSHELF_MASTER_KEY_BASE64") {
+			t.Fatalf("examples/onshelf.service must not set both master key sources: %q", line)
+		}
+	}
+	if !strings.Contains(raw, "out-of-band") || !strings.Contains(raw, "/etc/onshelf/master.key") {
+		t.Fatal("examples/onshelf.service comments must document out-of-band provisioning of /etc/onshelf/master.key")
+	}
+}
+
+func assertCloudMasterKeyTemplates(t *testing.T) {
+	t.Helper()
+
+	flyBytes, err := os.ReadFile("examples/fly.toml")
+	if err != nil {
+		t.Fatalf("read examples/fly.toml: %v", err)
+	}
+	flyRaw := string(flyBytes)
+	if !strings.Contains(flyRaw, "fly secrets set ONSHELF_MASTER_KEY_BASE64=") || !strings.Contains(flyRaw, "out-of-band") {
+		t.Fatal("examples/fly.toml must document out-of-band fly secrets set ONSHELF_MASTER_KEY_BASE64")
+	}
+	for _, line := range strings.Split(flyRaw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.Contains(trimmed, "ONSHELF_MASTER_KEY_BASE64") || strings.Contains(trimmed, "ONSHELF_MASTER_KEY_FILE") {
+			t.Fatalf("examples/fly.toml must not commit master key env var in active config: %q", trimmed)
+		}
+	}
+
+	railwayBytes, err := os.ReadFile("examples/railway.json")
+	if err != nil {
+		t.Fatalf("read examples/railway.json: %v", err)
+	}
+	var railway struct {
+		Services struct {
+			OnShelf struct {
+				Variables map[string]string `json:"variables"`
+			} `json:"onshelf"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal(railwayBytes, &railway); err != nil {
+		t.Fatalf("parse examples/railway.json: %v", err)
+	}
+	if val, ok := railway.Services.OnShelf.Variables["ONSHELF_MASTER_KEY_BASE64"]; !ok || val != "" {
+		t.Fatalf("examples/railway.json ONSHELF_MASTER_KEY_BASE64 must be present with empty value (no committed key), got ok=%v val=%q", ok, val)
+	}
+	if _, ok := railway.Services.OnShelf.Variables["ONSHELF_MASTER_KEY_FILE"]; ok {
+		t.Fatal("examples/railway.json must not set both master key sources")
+	}
+
+	renderBytes, err := os.ReadFile("examples/render.yaml")
+	if err != nil {
+		t.Fatalf("read examples/render.yaml: %v", err)
+	}
+	renderRaw := string(renderBytes)
+	if !strings.Contains(renderRaw, "key: ONSHELF_MASTER_KEY_BASE64\n        sync: false") || !strings.Contains(renderRaw, "out-of-band") {
+		t.Fatal("examples/render.yaml must declare ONSHELF_MASTER_KEY_BASE64 with sync: false and out-of-band comment")
+	}
+	if strings.Contains(renderRaw, "ONSHELF_MASTER_KEY_FILE") {
+		t.Fatal("examples/render.yaml must not set both master key sources")
+	}
+}
+
 func TestDevQuadletOperatorEnvContract(t *testing.T) {
 	t.Parallel()
 
-	assertQuadletContract(t, "onshelf-dev.container", devOperatorEnvFile, "/home/jduncan/onshelf-dev-data", "8090", expectedDevImageLine)
+	assertQuadletContract(t, "onshelf-dev.container", devOperatorEnvFile, "/home/jduncan/onshelf-dev-data", "8090", expectedDevImageLine, "onshelf-dev-master-key")
 
 	example, err := os.ReadFile("examples/onshelf.container")
 	if err != nil {
 		t.Fatalf("read examples/onshelf.container: %v", err)
 	}
 	exampleSections := parseQuadletSections(string(example))
+	assertQuadletMasterKey(t, "examples/onshelf.container", string(example), exampleSections["Container"], "onshelf-master-key")
 	for _, want := range []string{
 		"PodmanArgs=--env=ONSHELF_OPENWARNINGS_BASE_URL",
 		"PodmanArgs=--env=ONSHELF_OPENWARNINGS_CONTRIBUTE_URL",
@@ -195,6 +325,10 @@ func TestDevQuadletOperatorEnvContract(t *testing.T) {
 			}
 		}
 	}
+
+	assertComposeMasterKeyContract(t)
+	assertSystemdMasterKeyContract(t)
+	assertCloudMasterKeyTemplates(t)
 
 	readme, err := os.ReadFile("../README.md")
 	if err != nil {

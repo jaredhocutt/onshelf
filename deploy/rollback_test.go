@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -560,6 +561,29 @@ func TestRemoteRolloutSuccess(t *testing.T) {
 	}
 }
 
+func assertNoKeyFilesAndSameDataMount(t *testing.T, f *rolloutFixture, res rolloutResult) {
+	t.Helper()
+	if got := countOpsContaining(res.ops, "sudo mkdir -p "+testDataDir); got != 1 {
+		t.Fatalf("expected exactly 1 data mount mkdir for %s, got %d\nops: %v", testDataDir, got, res.ops)
+	}
+	for _, op := range res.ops {
+		if strings.Contains(op, ".key") {
+			t.Fatalf("rollout/rollback must not touch key files: %q", op)
+		}
+	}
+	if err := filepath.WalkDir(f.root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".key") {
+			t.Fatalf("rollout/rollback unexpectedly wrote key file %s", p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk fixture root: %v", err)
+	}
+}
+
 func TestRemoteRolloutFailurePoints(t *testing.T) {
 	t.Parallel()
 
@@ -615,6 +639,11 @@ func TestRemoteRolloutFailurePoints(t *testing.T) {
 			t.Parallel()
 			f := newRolloutFixture(t)
 			f.failRolloutOnStep = tc.failStep
+			if tc.failStep == "restart" {
+				devQuadlet := loadDevQuadlet(t, testLatestImage)
+				f.prevQuadlet = devQuadlet + "\n# prev\n"
+				f.newQuadlet = devQuadlet + "\n# new\n"
+			}
 			// First rollback health reply still serves EXPECTED_COMMIT to prove
 			// wait_for_health checks against PREV_COMMIT and retries.
 			f.rollbackHealthSeq = []string{
@@ -657,6 +686,7 @@ func TestRemoteRolloutFailurePoints(t *testing.T) {
 			if got := countOpsContaining(res.ops, "curl phase=2 "); got != tc.wantRollbackProbe {
 				t.Fatalf("expected %d rollback health probes, got %d\nops: %v", tc.wantRollbackProbe, got, res.ops)
 			}
+			assertNoKeyFilesAndSameDataMount(t, f, res)
 		})
 	}
 }
@@ -920,6 +950,9 @@ func TestRemoteRollbackFailureAggregation(t *testing.T) {
 func TestRemoteRolloutHealthDeadlineRollback(t *testing.T) {
 	t.Parallel()
 	f := newRolloutFixture(t)
+	devQuadlet := loadDevQuadlet(t, testLatestImage)
+	f.prevQuadlet = devQuadlet + "\n# prev\n"
+	f.newQuadlet = devQuadlet + "\n# new\n"
 	// Return status=ok with a stale commit throughout rollout so the real 30s deadline expires.
 	f.rolloutHealthJSON = `{"status":"ok","version":{"commit":"stale-commit"}}`
 	f.rollbackHealthSeq = []string{
@@ -962,6 +995,7 @@ func TestRemoteRolloutHealthDeadlineRollback(t *testing.T) {
 			t.Fatalf("probe %d used out-of-range curl timeout -m %d (want 1..5)", i, timeout)
 		}
 	}
+	assertNoKeyFilesAndSameDataMount(t, f, res)
 }
 
 func loadDevQuadlet(t *testing.T, image string) string {

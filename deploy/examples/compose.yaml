@@ -1,3 +1,7 @@
+# Provision the required 32-byte raw master key out-of-band before starting
+# (never commit it or place it inside /data):
+#   mkdir -p secrets && head -c 32 /dev/urandom > secrets/onshelf-master-key && chmod 0400 secrets/onshelf-master-key
+
 services:
   onshelf:
     image: ghcr.io/jduncan-rva/onshelf:latest
@@ -7,14 +11,21 @@ services:
       - "127.0.0.1:8089:8089"
     environment:
       ONSHELF_DATA_DIR: /data
+      ONSHELF_MASTER_KEY_FILE: /run/secrets/onshelf_master_key
       PORT: "8089"
       ONSHELF_COOKIE_SECURE: "1"
       TZ: UTC
     # Optional settings (SSO, metadata keys, Audiobookshelf allowlist):
     # env_file:
     #   - .env
+    secrets:
+      - onshelf_master_key
     volumes:
       - onshelf-data:/data
+
+secrets:
+  onshelf_master_key:
+    file: ./secrets/onshelf-master-key
 
 volumes:
   onshelf-data:
