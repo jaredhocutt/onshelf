@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -660,5 +661,42 @@ func TestOpenWarningsOfflineISBNSelectionParity(t *testing.T) {
 		if !slices.Equal(off.ISBN13s, tc.wantISBNs) || len(off.ISBN10s) != 0 {
 			t.Fatalf("offline %s ISBN lists got13=%v got10=%v, want13=%v empty10", tc.workID, off.ISBN13s, off.ISBN10s, tc.wantISBNs)
 		}
+	}
+}
+
+type failingOWLookup struct{ err error }
+
+func (l failingOWLookup) LookupBook(context.Context, library.OpenWarningsQuery) (*library.OpenWarningsResult, error) {
+	return nil, l.err
+}
+
+func (l failingOWLookup) LookupBooksBatch(context.Context, []library.OpenWarningsQuery) ([]*library.OpenWarningsResult, error) {
+	return nil, l.err
+}
+
+func TestGetWorkOpenWarningsLookupErrorPropagates(t *testing.T) {
+	t.Parallel()
+	env := newOverlayEnv(t, makeRelease(t, "1.0.0", func(*sql.DB) {}))
+	ctx := context.Background()
+	w, err := env.store.CreateWork(ctx, env.alice, library.CreateWorkInput{
+		Title: "Local Warned", ISBN: "9780441172719", Owned: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.AddContentWarning(ctx, env.alice, w.ID, library.ContentWarningInput{
+		Label: "Local Gore", Severity: "minor",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := errors.New("openwarnings unavailable")
+	env.store.SetOpenWarningsLookup(failingOWLookup{err: sentinel})
+
+	detail, err := env.store.GetWork(ctx, env.alice, w.ID)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected wrapped sentinel, got err=%v", err)
+	}
+	if detail != nil {
+		t.Fatalf("expected nil detail on lookup failure, got %+v", detail)
 	}
 }
