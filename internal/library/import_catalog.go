@@ -62,8 +62,8 @@ func editionYear(in CreateWorkInput) *int {
 // when none exist and `series` is unlocked) on an existing work and returns the
 // edition to attach to, whether a series row was seeded, and whether
 // page_count is manually locked. An empty edition ID means a new edition may
-// be needed; identifierless matches reuse the oldest edition so retries do not
-// add duplicates.
+// be needed; identifierless matches reuse the oldest edition (skipping
+// audiobook editions for non-audiobook rows) so retries do not add duplicates.
 func (s *Store) seedMatchedCatalogTx(ctx context.Context, tx *sql.Tx, match workMatch, in CreateWorkInput, identified bool) (string, bool, bool, error) {
 	work, err := loadCatalogTx(ctx, tx, match.workID)
 	if err != nil {
@@ -81,13 +81,10 @@ func (s *Store) seedMatchedCatalogTx(ctx context.Context, tx *sql.Tx, match work
 		}
 	}
 	editionID := match.editionID
+	format := NormalizeFormat(in.Format)
 	if editionID == "" && !identified {
-		err := tx.QueryRowContext(ctx, `SELECT id FROM editions WHERE work_id = ? ORDER BY created_at ASC, id ASC LIMIT 1`, match.workID).Scan(&editionID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", seriesAdded, pageLocked, nil
-		}
-		if err != nil {
-			return "", false, false, fmt.Errorf("load matched edition: %w", err)
+		if editionID, err = matchedEditionIDTx(ctx, tx, match.workID, format); err != nil {
+			return "", false, false, err
 		}
 	}
 	if editionID == "" {
@@ -103,11 +100,27 @@ func (s *Store) seedMatchedCatalogTx(ctx context.Context, tx *sql.Tx, match work
 		publisher = CASE WHEN publisher = '' THEN ? ELSE publisher END,
 		published_year = COALESCE(published_year, ?)
 		WHERE id = ?`,
-		NormalizeFormat(in.Format), pages, strings.TrimSpace(in.Publisher), editionYear(in), editionID)
+		format, pages, strings.TrimSpace(in.Publisher), editionYear(in), editionID)
 	if err != nil {
 		return "", false, false, fmt.Errorf("seed edition: %w", err)
 	}
 	return editionID, seriesAdded, pageLocked, nil
+}
+
+func matchedEditionIDTx(ctx context.Context, tx *sql.Tx, workID, format string) (string, error) {
+	query := `SELECT id FROM editions WHERE work_id = ? ORDER BY created_at ASC, id ASC LIMIT 1`
+	if format != "audiobook" {
+		query = `SELECT id FROM editions WHERE work_id = ? AND format != 'audiobook' ORDER BY created_at ASC, id ASC LIMIT 1`
+	}
+	var editionID string
+	err := tx.QueryRowContext(ctx, query, workID).Scan(&editionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("load matched edition: %w", err)
+	}
+	return editionID, nil
 }
 
 func (s *Store) seedMatchedSeriesTx(ctx context.Context, tx *sql.Tx, workID string, overrides map[string]bool, name string, pos *float64) (bool, error) {
