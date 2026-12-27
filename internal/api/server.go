@@ -347,7 +347,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		u, grant, err := s.resolveRESTCaller(r)
 		if errors.Is(err, auth.ErrInvalidAccessToken) {
-			s.writeInvalidToken(w, r, err)
+			s.writeInvalidToken(w, r)
 			return
 		}
 		if err != nil {

@@ -297,10 +297,10 @@ func (s *Server) resolveRESTCaller(r *http.Request) (*auth.User, *auth.AccessTok
 	return u, nil, err
 }
 
-// writeInvalidToken answers a rejected OIDC access token with an RFC 6750
-// challenge; the reason is logged, never returned (it holds no raw token).
-func (s *Server) writeInvalidToken(w http.ResponseWriter, r *http.Request, err error) {
-	_ = err
+// writeInvalidToken records a fixed invalid_token auth failure in the audit
+// log and writes an RFC 6750 401 challenge. The response carries no detail
+// about the rejected token.
+func (s *Server) writeInvalidToken(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, "auth.access_token", "failure", "", "reason", "invalid_token")
 	w.Header().Set("WWW-Authenticate", `Bearer realm="onshelf", error="invalid_token"`)
 	writeErr(w, http.StatusUnauthorized, "invalid_token")
