@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -163,6 +164,9 @@ type Box struct {
 	gcm cipher.AEAD
 }
 
+func (*Box) String() string   { return "secretkey.Box(redacted)" }
+func (*Box) GoString() string { return "secretkey.Box(redacted)" }
+
 // Box returns a Box keyed by HKDF-SHA-256(master, info=purpose).
 func (m *MasterKey) Box(purpose Purpose) (*Box, error) {
 	if m == nil {
@@ -171,9 +175,56 @@ func (m *MasterKey) Box(purpose Purpose) (*Box, error) {
 	if purpose == "" {
 		return nil, errors.New("key purpose is required")
 	}
-	key, err := hkdf.Key(sha256.New, m.key[:], nil, string(purpose), Size)
+	return m.box(string(purpose), string(purpose))
+}
+
+// familyBoxDomain prefixes every family-scoped HKDF info string. Its NUL byte
+// keeps scoped contexts disjoint from printable legacy purpose labels.
+const familyBoxDomain = "onshelf/v1/family-box\x00"
+
+// FamilyBox returns a Box keyed by HKDF-SHA-256(master, info=ctx) where ctx is
+// familyBoxDomain followed by the family ID and purpose, each prefixed with its
+// 4-byte big-endian length, so no two (family, purpose) pairs share a key and
+// none collides with a legacy Box(purpose) key. familyID must be a canonical
+// 32-character lowercase hexadecimal OnShelf ID.
+func (m *MasterKey) FamilyBox(familyID string, purpose Purpose) (*Box, error) {
+	if m == nil {
+		return nil, errors.New("master key is required")
+	}
+	if !canonicalID(familyID) {
+		return nil, fmt.Errorf("family ID %q must be 32 lowercase hexadecimal characters", familyID)
+	}
+	if purpose == "" {
+		return nil, errors.New("key purpose is required")
+	}
+	info := make([]byte, 0, len(familyBoxDomain)+8+len(familyID)+len(purpose))
+	info = append(info, familyBoxDomain...)
+	info = binary.BigEndian.AppendUint32(info, uint32(len(familyID)))
+	info = append(info, familyID...)
+	info = binary.BigEndian.AppendUint32(info, uint32(len(purpose)))
+	info = append(info, purpose...)
+	return m.box(string(info), fmt.Sprintf("family %s %s", familyID, purpose))
+}
+
+// canonicalID reports whether id matches db.NewID's 32-character lowercase hex form.
+func canonicalID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// box derives an AES-256-GCM Box from HKDF info; label names it in errors.
+func (m *MasterKey) box(info, label string) (*Box, error) {
+	key, err := hkdf.Key(sha256.New, m.key[:], nil, info, Size)
 	if err != nil {
-		return nil, fmt.Errorf("derive %s key: %w", purpose, err)
+		return nil, fmt.Errorf("derive %s key: %w", label, err)
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
