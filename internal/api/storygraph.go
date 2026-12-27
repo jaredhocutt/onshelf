@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 
 	"github.com/jduncan-rva/onshelf/internal/importer"
 	"github.com/jduncan-rva/onshelf/internal/library"
@@ -20,24 +19,12 @@ const (
 	maxConcurrentImports = 2
 )
 
-var (
-	errMissingFileField = errors.New("missing 'file' form field")
-
-	importLimitersMu sync.Mutex
-	importLimiters   = make(map[*Server]chan struct{})
-)
+var errMissingFileField = errors.New("missing 'file' form field")
 
 func (s *Server) acquireImportSlot() (func(), bool) {
-	importLimitersMu.Lock()
-	sem := importLimiters[s]
-	if sem == nil {
-		sem = make(chan struct{}, maxConcurrentImports)
-		importLimiters[s] = sem
-	}
-	importLimitersMu.Unlock()
 	select {
-	case sem <- struct{}{}:
-		return func() { <-sem }, true
+	case s.importSlots <- struct{}{}:
+		return func() { <-s.importSlots }, true
 	default:
 		return nil, false
 	}
