@@ -10,7 +10,6 @@ import (
 type goodreadsExistingRun struct {
 	id         string
 	finishedAt string
-	sourceKey  string
 	createdAt  int64
 }
 
@@ -21,8 +20,9 @@ type goodreadsSnapshot struct {
 }
 
 type goodreadsUpdate struct {
-	id string
-	to ReadRunInput
+	id         string
+	finishedAt string
+	sourceKey  string
 }
 
 type goodreadsPlan struct {
@@ -118,12 +118,12 @@ func listGoodreadsKeyedRunsTx(ctx context.Context, tx *sql.Tx, userID, workID st
 	occupied := map[string]bool{}
 	for rows.Next() {
 		var r goodreadsExistingRun
-		var status string
-		if err := rows.Scan(&r.id, &status, &r.finishedAt, &r.sourceKey, &r.createdAt); err != nil {
+		var status, sourceKey string
+		if err := rows.Scan(&r.id, &status, &r.finishedAt, &sourceKey, &r.createdAt); err != nil {
 			_ = rows.Close()
 			return nil, nil, fmt.Errorf("scan goodreads run: %w", err)
 		}
-		occupied[r.sourceKey] = true
+		occupied[sourceKey] = true
 		if status == "finished" {
 			finished = append(finished, r)
 		}
@@ -163,7 +163,7 @@ func planGoodreadsDatedRun(plan *goodreadsPlan, existing []goodreadsExistingRun,
 		return deficit - 1
 	}
 	if deficit == 0 {
-		plan.update = &goodreadsUpdate{id: selectGoodreadsUpdateTarget(existing).id, to: dated}
+		plan.update = &goodreadsUpdate{id: selectGoodreadsUpdateTarget(existing).id, finishedAt: dated.FinishedAt, sourceKey: dated.SourceKey}
 	}
 	return deficit
 }
@@ -221,7 +221,7 @@ func (s *Store) applyGoodreadsPlanTx(ctx context.Context, tx *sql.Tx, userID, wo
 		res, err := tx.ExecContext(ctx, `
 			UPDATE read_runs SET finished_at = ?, source_key = ?
 			WHERE id = ? AND user_id = ?
-		`, u.to.FinishedAt, u.to.SourceKey, u.id, userID)
+		`, u.finishedAt, u.sourceKey, u.id, userID)
 		if err != nil {
 			return fmt.Errorf("update goodreads run: %w", err)
 		}
