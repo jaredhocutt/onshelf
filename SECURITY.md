@@ -26,3 +26,35 @@ OnShelf is a self-hosted, single-binary application. Its security depends on how
 - **Formula-safe CSV export.** Exported CSV cells that start with spreadsheet formula characters are neutralised, so opening an export in a spreadsheet does not execute injected formulas. Re-importing an export remains lossless.
 
 Accounts are local bcrypt passwords, optional OIDC SSO, or SHA-256-hashed API keys. Protect API keys and passwords as you would any other credential.
+
+## Security audit log
+
+OnShelf emits structured JSON security audit records via `slog` with `msg` set to `"audit"` so operators can inspect and alert on authentication, account, API key, and integration changes in their existing log pipeline.
+
+### Record fields
+
+Each record includes:
+
+- `time` — RFC 3339 timestamp
+- `level` — log level
+- `msg` — always `"audit"`
+- `event` — event name (listed below)
+- `outcome` — `success`, `failure`, or `throttled`
+- `actor_id` — ID of the acting account when known
+- `actor_role` — role of the acting account when known
+- `target_id` — ID of the affected user, API key, or resource when applicable
+- `client_ip` — resolved client IP (honors `X-Forwarded-For` only from loopback or `ONSHELF_TRUSTED_PROXIES`)
+- `reason` — optional machine-readable reason on failures or throttled attempts
+- `account_fingerprint` — optional non-secret fingerprint on failed logins instead of the raw email
+
+### Audited events
+
+- **Authentication:** `auth.setup`, `auth.login`, `auth.logout`, `auth.sso_login`, `auth.access_token`, `auth.password_change`
+- **Accounts:** `user.create`, `user.password_reset`
+- **API keys:** `api_key.create`, `api_key.revoke`
+- **Settings:** `settings.llm.update`, `settings.embedding.update`, `settings.reranker.update`, `settings.openwarnings.update`, `settings.search_links.update`
+- **Connectors:** `audiobookshelf.link`, `audiobookshelf.unlink`
+
+### Redaction guarantee
+
+Audit records never include secrets or credential material: no passwords, password hashes, session tokens, API keys, OIDC tokens, `Authorization` headers, encryption keys, or provider keys.
