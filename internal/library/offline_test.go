@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -405,5 +406,65 @@ func TestOfflineWorksOpenWarningsBatchOverlay(t *testing.T) {
 	beta := byID[wClean.ID]
 	if beta.ContentWarningStatus != ContentWarningStatusVerifiedNone || beta.ContentWarnings == nil || len(beta.ContentWarnings) != 0 {
 		t.Fatalf("beta warnings=%#v status=%q", beta.ContentWarnings, beta.ContentWarningStatus)
+	}
+}
+
+func TestOfflineWarningSnapshotAcrossOverrideCommit(t *testing.T) {
+	t.Parallel()
+	s, alice, _ := audiobookFixture(t)
+	// Allow a writer to commit on a second WAL connection while the reader is open.
+	s.db.SetMaxOpenConns(2)
+	ctx := t.Context()
+
+	w, err := s.CreateWork(ctx, alice, CreateWorkInput{Title: "Dismissed warning", Owned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const warningID = "ow.violence"
+	if _, err := s.DismissContentWarning(ctx, alice, w.ID, warningID, "Violence"); err != nil {
+		t.Fatal(err)
+	}
+	s.SetOpenWarningsLookup(&stubOfflineOWLookup{results: []*OpenWarningsResult{{
+		WorkID: "dataset-work", WarningStatus: ContentWarningStatusHasWarnings,
+		Warnings: []OpenWarningsRolledUpWarning{{WarningID: warningID, Label: "Violence", Severity: "moderate"}},
+	}}})
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	index := map[string]int{w.ID: 0}
+	warnings, err := loadOfflineContentWarnings(ctx, tx, alice, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddContentWarning(ctx, alice, w.ID, ContentWarningInput{
+		Label: "Local violence", Severity: "minor", OpenWarningsID: warningID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dismissals, err := loadOfflineContentWarningDismissals(ctx, tx, alice, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	before := []OfflineWork{{ID: w.ID, Title: w.Title}}
+	if err := s.applyOfflineOpenWarnings(ctx, before, []string{""}, warnings, dismissals); err != nil {
+		t.Fatal(err)
+	}
+	if got := before[0].ContentWarnings; len(got) != 0 {
+		t.Fatalf("in-flight snapshot resurrected a dismissed warning: %+v", got)
+	}
+
+	after, err := s.OfflineWorks(ctx, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := after[0].ContentWarnings; len(got) != 1 || got[0].WarningID != warningID || got[0].Origin != ContentWarningOriginLocal {
+		t.Fatalf("new snapshot should show only the local override, got %+v", got)
 	}
 }

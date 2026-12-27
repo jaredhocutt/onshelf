@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"slices"
 	"strings"
@@ -50,11 +51,7 @@ func (s *Store) OfflineWorks(ctx context.Context, userID string) ([]OfflineWork,
 	if err != nil {
 		return nil, err
 	}
-	localWarningsByIdx, err := s.loadOfflineContentWarnings(ctx, userID, index)
-	if err != nil {
-		return nil, err
-	}
-	dismissalsByIdx, err := s.loadOfflineContentWarningDismissals(ctx, userID, index)
+	localWarningsByIdx, dismissalsByIdx, err := s.loadOfflineWarningSnapshot(ctx, userID, index)
 	if err != nil {
 		return nil, err
 	}
@@ -264,8 +261,30 @@ func (s *Store) loadOfflineCopies(ctx context.Context, userID string, index map[
 	return copiesByIdx, nil
 }
 
-func (s *Store) loadOfflineContentWarnings(ctx context.Context, userID string, index map[string]int) (map[int][]ContentWarning, error) {
-	rows, err := s.db.QueryContext(ctx, `
+// Read both sides of the override/dismissal transition in one snapshot.
+func (s *Store) loadOfflineWarningSnapshot(ctx context.Context, userID string, index map[string]int) (map[int][]ContentWarning, map[int][]DismissedContentWarning, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin offline warning snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	warnings, err := loadOfflineContentWarnings(ctx, tx, userID, index)
+	if err != nil {
+		return nil, nil, err
+	}
+	dismissals, err := loadOfflineContentWarningDismissals(ctx, tx, userID, index)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("commit offline warning snapshot: %w", err)
+	}
+	return warnings, dismissals, nil
+}
+
+func loadOfflineContentWarnings(ctx context.Context, tx *sql.Tx, userID string, index map[string]int) (map[int][]ContentWarning, error) {
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, work_id, openwarnings_id, label, domain, severity, note, source, source_url, created_at, updated_at
 		FROM work_content_warnings
 		WHERE work_id IN (SELECT w.id FROM works w WHERE `+visibleWork+`)
@@ -292,8 +311,8 @@ func (s *Store) loadOfflineContentWarnings(ctx context.Context, userID string, i
 	return byIdx, nil
 }
 
-func (s *Store) loadOfflineContentWarningDismissals(ctx context.Context, userID string, index map[string]int) (map[int][]DismissedContentWarning, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func loadOfflineContentWarningDismissals(ctx context.Context, tx *sql.Tx, userID string, index map[string]int) (map[int][]DismissedContentWarning, error) {
+	rows, err := tx.QueryContext(ctx, `
 		SELECT d.work_id, d.warning_id, d.label, d.created_at
 		FROM work_content_warning_dismissals d
 		JOIN works w ON w.id = d.work_id
