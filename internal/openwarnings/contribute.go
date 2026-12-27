@@ -241,11 +241,11 @@ func (s *Service) resolveContributionEndpoint(ctx context.Context) (*url.URL, bo
 		u := *s.contribute.url
 		return &u, true, nil
 	}
-	r, err := s.loadRow(ctx)
+	r, err := s.state.Load(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	raw := strings.TrimSpace(r.contributeURL)
+	raw := strings.TrimSpace(r.ContributeURL)
 	if raw == "" {
 		return nil, false, nil
 	}
